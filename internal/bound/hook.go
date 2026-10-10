@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,9 +68,33 @@ func Hook(args []string, r io.Reader, w io.Writer) int {
 
 // decide classifies the tool and returns (action, updated tool_input, reason).
 func decide(in hookInput, l Limits) (string, map[string]interface{}, string) {
-	name := strings.ToLower(in.ToolName)
+	name := hookToolName(in.ToolName)
 	switch {
-	case name == "shell" || name == "bash" || name == "exec_command" || name == "run_terminal_cmd":
+	case name == "exec_command":
+		updated := hookOutputLimit(in.ToolInput, l)
+		commandKey := "cmd"
+		cmd, ok := in.ToolInput[commandKey].(string)
+		if !ok {
+			commandKey = "command"
+			cmd, _ = in.ToolInput[commandKey].(string)
+		}
+		cwd := firstString(in.ToolInput, "workdir", "working_directory")
+		if cwd == "" {
+			cwd = in.Cwd
+		}
+		d := RewriteShell(cmd, cwd, l)
+		if d.Action == "rewrite" {
+			if updated == nil {
+				updated = clone(in.ToolInput)
+			}
+			updated[commandKey] = d.Command
+		}
+		return "allow", updated, d.Reason
+
+	case name == "write_stdin":
+		return "allow", hookOutputLimit(in.ToolInput, l), "tool output budget bounded"
+
+	case name == "shell" || name == "bash" || name == "run_terminal_cmd":
 		cmd, _ := in.ToolInput["command"].(string)
 		cwd := in.Cwd
 		if wd, ok := in.ToolInput["working_directory"].(string); ok && wd != "" {
@@ -129,6 +154,46 @@ func decide(in hookInput, l Limits) (string, map[string]interface{}, string) {
 		return "allow", updated, "head_limit bounded"
 	}
 	return "allow", nil, ""
+}
+
+// Only known leaf-tool aliases are normalized. In particular, functions.exec is
+// opaque JavaScript: rewriting its source cannot safely bound its nested calls.
+func hookToolName(name string) string {
+	name = strings.ToLower(name)
+	switch name {
+	case "functions.exec_command", "tools.exec_command":
+		return "exec_command"
+	case "functions.write_stdin", "tools.write_stdin":
+		return "write_stdin"
+	default:
+		return name
+	}
+}
+
+// This is a transport token-budget fallback, not full-output retention or an
+// exact byte cap. Apply it even when shell rewriting cannot handle the command.
+func hookOutputLimit(input map[string]interface{}, l Limits) map[string]interface{} {
+	budget := l.ToolOutputDefault
+	valid := false
+	switch n := input["max_output_tokens"].(type) {
+	case int:
+		if n > 0 {
+			budget, valid = min(n, l.ToolOutputHard), n <= l.ToolOutputHard
+		}
+	case float64:
+		if n > 0 && !math.IsInf(n, 0) && n == math.Trunc(n) {
+			if n <= float64(l.ToolOutputHard) {
+				return nil
+			}
+			budget = l.ToolOutputHard
+		}
+	}
+	if valid {
+		return nil
+	}
+	updated := clone(input)
+	updated["max_output_tokens"] = budget
+	return updated
 }
 
 func clone(m map[string]interface{}) map[string]interface{} {

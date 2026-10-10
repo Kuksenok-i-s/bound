@@ -23,6 +23,22 @@ Reduce what enters context while retaining the evidence required to finish.
 
 ## Bounded output
 
+- For output whose size is unknown, select a capture boundary before executing.
+  `bound exec -- python3 script.py` captures arbitrary noninteractive argv;
+  `bound exec -- /bin/bash script.sh` covers compound commands and heredocs using
+  the explicitly selected shell. It preserves the environment, adds no timeout,
+  retains full bytes and status, and caps its receipt plus preview at 12,000 bytes.
+  Poll the same process with `write_stdin`; use its live spill for excerpts.
+  The limit must not terminate the producer or discard its evidence.
+- `bound capture < results.jsonl` bounds a combined result stream. Its producer
+  exit is unknown unless supplied with `--exit N`; use `bound exec` for commands.
+  Avoid printing the original results again after capturing them.
+- Hooks are not universal enforcement. Codex 0.153.4 emits shell hooks as
+  `Bash/{command}` and does not pre-hook `write_stdin` or outer `functions.exec`.
+  Keep an explicit output budget for both nested tools and the outer JS result;
+  collect detailed results in artifacts and print a compact aggregate. Independent
+  `text()`/`notify()` calls can bypass cooperative capture. Native token limits
+  are a fallback, not an exact byte limit or proof that full output was retained.
 - `bound run -- <cmd>` retains merged stdout/stderr and a `.meta.json` termination
   record, including small output. Check the actual exit status and timeout reason.
   Retain full per-check diagnostics; use targeted excerpts for context.

@@ -81,7 +81,7 @@ func Tree(args []string, w io.Writer) int {
 		return 1
 	}
 	sort.Strings(out[:0]) // keep walk order (already sorted by WalkDir)
-	e := newEnvelope(l.RunChars * 2)
+	e := newEnvelope(l.RunChars)
 	e.linef("[bound tree] %s depth=%d dirs=%d files=%d shown=%d skipped_dirs=%d truncated=%v", root, depth, dirs, files, shown, skipped, truncated)
 	e.lines(out)
 	if truncated {

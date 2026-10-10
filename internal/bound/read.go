@@ -36,10 +36,11 @@ func Read(args []string, w io.Writer) int {
 		fmt.Fprintf(w, "[bound read] %s: %v\n", path, err)
 		return 1
 	}
-	e := newEnvelope(l.RunChars * 3) // reads are the one place a bigger budget is legitimate
+	e := newEnvelope(l.RunChars)
 	hdr := fmt.Sprintf("[bound read] %s lines=%d bytes=%s (%s)", path, total, Human(size), Tokens(size))
 
-	e.raw(fmt.Sprintf("full: %s\n", path))
+	e.setSource(path)
+	e.setNext(ShellQuote([]string{"bound", "read", path, "--bytes", fmt.Sprintf("1:%d", max(1, min(int(size), 1024)))}))
 	if query, ok := flags["query"]; ok {
 		if _, other := flags["grep"]; other {
 			fmt.Fprintln(w, "bound read: --query and --grep are mutually exclusive")
@@ -73,7 +74,7 @@ func Read(args []string, w io.Writer) int {
 			fmt.Fprintln(w, err)
 			return 2
 		}
-		n := min(b-a+1, l.RunChars*3/2)
+		n := min(b-a+1, l.RunChars)
 		data, err := io.ReadAll(io.LimitReader(f, int64(n)))
 		if err != nil {
 			fmt.Fprintln(w, "incomplete=true:", err)

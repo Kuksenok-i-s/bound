@@ -62,8 +62,10 @@ func quoteWord(a string) string {
 func SimpleArgv(cmd string) ([]string, bool) { return simpleArgv(cmd, isWindows) }
 
 func simpleArgv(cmd string, windows bool) (argv []string, ok bool) {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
+	if windows {
+		cmd = strings.TrimSpace(cmd)
+	}
+	if strings.TrimSpace(cmd) == "" {
 		return nil, false
 	}
 	meta := "|&;<>`$()\n*?[]{}~#"
@@ -87,8 +89,16 @@ func simpleArgv(cmd string, windows bool) (argv []string, ok bool) {
 			if c == quote {
 				quote = 0
 			} else if !windows && quote == '"' && c == '\\' && i+1 < len(cmd) {
-				i++
-				cur.WriteByte(cmd[i])
+				// POSIX double quotes retain backslashes before ordinary
+				// characters; only these five characters are escaped.
+				if strings.ContainsRune("$`\"\\\n", rune(cmd[i+1])) {
+					i++
+					if cmd[i] != '\n' {
+						cur.WriteByte(cmd[i])
+					}
+				} else {
+					cur.WriteByte(c)
+				}
 			} else if quote == '"' && (c == '$' || c == '`') {
 				return nil, false
 			} else {
@@ -97,10 +107,15 @@ func simpleArgv(cmd string, windows bool) (argv []string, ok bool) {
 		case c == '\'' || c == '"':
 			quote = c
 			inWord = true
-		case !windows && c == '\\' && i+1 < len(cmd):
+		case !windows && c == '\\':
+			if i+1 == len(cmd) {
+				return nil, false
+			}
 			i++
-			cur.WriteByte(cmd[i])
-			inWord = true
+			if cmd[i] != '\n' {
+				cur.WriteByte(cmd[i])
+				inWord = true
+			}
 		case c == ' ' || c == '\t':
 			flush()
 		case strings.IndexByte(meta, c) >= 0:

@@ -13,35 +13,42 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+// MaxOutputBytes is the hard byte budget for data views, not hook protocol JSON.
+const MaxOutputBytes = 12000
 
 // Limits are the soft/hard budgets applied to every envelope. Soft limits are
 // defaults the agent gets without asking; hard limits cannot be exceeded from
 // the command line so a single tool result stays small even on a bad call.
 type Limits struct {
-	RunLines     int // lines shown for a long command (head+tail)
-	RunChars     int // hard cap on envelope size in bytes
-	GrepDefault  int
-	GrepHard     int
-	ReadSoft     int // files up to this many lines are shown in full
-	ReadHard     int // above this a range is required
-	DiffSoft     int
-	DiffHard     int
-	LogTail      int
-	LogHard      int
-	TreeDepth    int
-	TreeMax      int
-	QueryDefault int
-	QueryHard    int
-	EventMax     int
-	ProfileBins  int // histogram bins printed by `bound log --profile`
-	ProfileFit   int // most recent logical events used for the Hawkes fit
+	RunLines          int // lines shown for a long command (head+tail)
+	RunChars          int // hard cap on envelope size in bytes
+	ToolOutputDefault int // host tool fallback token budget
+	ToolOutputHard    int // maximum host tool fallback token budget
+	GrepDefault       int
+	GrepHard          int
+	ReadSoft          int // files up to this many lines are shown in full
+	ReadHard          int // above this a range is required
+	DiffSoft          int
+	DiffHard          int
+	LogTail           int
+	LogHard           int
+	TreeDepth         int
+	TreeMax           int
+	QueryDefault      int
+	QueryHard         int
+	EventMax          int
+	ProfileBins       int // histogram bins printed by `bound log --profile`
+	ProfileFit        int // most recent logical events used for the Hawkes fit
 }
 
 // DefaultLimits returns the built-in budgets, overridable via BOUND_* env vars.
 func DefaultLimits() Limits {
 	l := Limits{
-		RunLines: 60, RunChars: 12000,
+		RunLines: 60, RunChars: MaxOutputBytes,
+		ToolOutputDefault: 2000, ToolOutputHard: 2000,
 		GrepDefault: 100, GrepHard: 500,
 		ReadSoft: 500, ReadHard: 2000,
 		DiffSoft: 800, DiffHard: 5000,
@@ -53,7 +60,9 @@ func DefaultLimits() Limits {
 	}
 	envInt("BOUND_RUN_LINES", &l.RunLines)
 	envInt("BOUND_RUN_CHARS", &l.RunChars)
-	l.RunChars = min(12000, max(1024, l.RunChars))
+	l.RunChars = min(MaxOutputBytes, max(1024, l.RunChars))
+	envInt("BOUND_TOOL_OUTPUT_TOKENS", &l.ToolOutputDefault)
+	l.ToolOutputDefault = min(l.ToolOutputHard, l.ToolOutputDefault)
 	envInt("BOUND_GREP_MAX", &l.GrepDefault)
 	envInt("BOUND_READ_SOFT", &l.ReadSoft)
 	envInt("BOUND_READ_HARD", &l.ReadHard)
@@ -280,15 +289,28 @@ func ShellQuote(argv []string) string {
 // the char cap are trimmed, never dropped silently.
 type envelope struct {
 	b         strings.Builder
+	limit     int
 	cap       int
 	truncated bool
+	source    string
 	next      string
 }
 
 const truncationNotice = "[bound] truncated=true; omitted text remains in the source artifact\n"
 
 func newEnvelope(capChars int) *envelope {
-	return &envelope{cap: max(0, capChars-len(truncationNotice)-1)}
+	limit := min(MaxOutputBytes, max(0, capChars))
+	return &envelope{limit: limit, cap: max(0, limit-len(truncationNotice)-1)}
+}
+
+// bytePrefix never splits a UTF-8 rune when its input is valid UTF-8. Invalid
+// source bytes remain unchanged; the complete artifact is always authoritative.
+func bytePrefix(s string, n int) string {
+	n = min(len(s), max(0, n))
+	for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (e *envelope) linef(format string, a ...any) {
@@ -302,13 +324,13 @@ func (e *envelope) line(s string) {
 	}
 	if len(s) > 400 {
 		e.truncated = true
-		s = s[:400] + " …"
+		s = bytePrefix(s, 400) + " …"
 	}
 	if e.b.Len()+len(s)+1 > e.cap {
 		e.truncated = true
 		room := e.cap - e.b.Len() - 1
 		if room > 0 {
-			s = s[:room]
+			s = bytePrefix(s, room)
 		} else {
 			return
 		}
@@ -333,24 +355,23 @@ func (e *envelope) raw(s string) {
 	room := e.cap - e.b.Len()
 	if len(s) > room {
 		e.truncated = true
-		s = s[:max(0, room)]
+		s = bytePrefix(s, room)
 	}
 	e.b.WriteString(s)
 }
 
-// Reserve an executable follow-up before flush, including when excerpts fill
-// the budget. Metadata and source references precede any optional body text.
-func (e *envelope) setNext(command string) {
-	candidate := "next: " + command + "\n"
-	if len(candidate) > e.cap {
+// Keep complete source references and executable follow-ups outside optional
+// body text so late metadata can reclaim space without losing earlier metadata.
+func (e *envelope) reserveMetadata(source, next string) bool {
+	cap := max(0, e.limit-len(truncationNotice)-1)
+	if len(source)+len(next) > cap {
 		e.truncated = true
-		e.line("follow-up exceeds output budget; use the source reference above")
-		return
+		return false
 	}
-	e.next = candidate
-	e.cap = max(0, e.cap-len(e.next))
+	e.source, e.next = source, next
+	e.cap = cap - len(source) - len(next)
 	if e.b.Len() > e.cap {
-		s := e.b.String()[:max(0, e.cap-1)]
+		s := bytePrefix(e.b.String(), e.cap-1)
 		e.b.Reset()
 		e.b.WriteString(s)
 		if e.cap > 0 {
@@ -358,15 +379,36 @@ func (e *envelope) setNext(command string) {
 		}
 		e.truncated = true
 	}
+	return true
+}
+
+func (e *envelope) setSource(path string) {
+	if !e.reserveMetadata("full: "+path+"\n", e.next) {
+		e.line("source reference exceeds output budget")
+	}
+}
+
+func (e *envelope) setNext(command string) {
+	if !e.reserveMetadata(e.source, "next: "+command+"\n") {
+		e.line("follow-up exceeds output budget; use the source reference above")
+	}
 }
 
 func (e *envelope) flush(w io.Writer) int64 {
-	s := e.String() + e.next
+	s := e.source + e.String()
+	if e.next != "" && len(s) > 0 && !strings.HasSuffix(s, "\n") {
+		s += "\n"
+	}
+	s += e.next
 	if e.truncated {
 		if len(s) > 0 && !strings.HasSuffix(s, "\n") {
 			s += "\n"
 		}
-		s += truncationNotice
+		notice := truncationNotice
+		if e.limit < len(notice) {
+			notice = "truncated=true\n"
+		}
+		s += bytePrefix(notice, e.limit-len(s))
 	}
 	_, _ = io.WriteString(w, s)
 	return int64(len(s))

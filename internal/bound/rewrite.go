@@ -67,14 +67,18 @@ var (
 
 // RewriteShell decides what to do with a shell command the agent is about to run.
 func RewriteShell(cmd string, cwd string, l Limits) Decision {
-	self := quoteForHook(Self())
+	selfPath := Self()
+	self := quoteForHook(selfPath)
 	trimmed := strings.TrimSpace(cmd)
-	if trimmed == "" || strings.Contains(trimmed, "bound ") || strings.HasPrefix(trimmed, self) {
+	if trimmed == "" {
 		return Decision{Action: "allow"}
 	}
-	argv, ok := SimpleArgv(trimmed)
+	argv, ok := SimpleArgv(cmd)
 	if !ok {
 		return Decision{Action: "allow", Reason: "compound command; not rewritten"}
+	}
+	if isBoundExecutable(argv[0], selfPath) {
+		return Decision{Action: "allow"}
 	}
 	// Drop `sudo`/`env`/`time` prefixes for classification only.
 	base := argv
@@ -148,7 +152,40 @@ func RewriteShell(cmd string, cwd string, l Limits) Decision {
 			return Decision{Action: "rewrite", Command: self + " run -- " + ShellQuote(argv), Reason: "wrapped in bound run (bounded envelope, full output spilled to file)"}
 		}
 	}
+	// Preserve known test-runner handling above. Raw execution is limited to
+	// explicit, noninteractive POSIX argv; do not infer the host's outer shell.
+	if !isWindows && len(base) == len(argv) && len(argv) > 1 {
+		switch name {
+		case "python", "python3":
+			interactive := argv[1] == "-"
+			for _, arg := range argv[1:] {
+				// Be conservative about combined flags (-qi, -ic, ...) too.
+				if arg == "--inspect" || strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg, "i") {
+					interactive = true
+				}
+			}
+			if !interactive {
+				return Decision{Action: "rewrite", Command: self + " exec -- " + ShellQuote(argv), Reason: "Python output captured without changing argv"}
+			}
+		case "sh", "bash", "dash", "zsh", "ksh":
+			if len(argv) >= 3 && (argv[1] == "-c" || argv[1] == "-lc") {
+				return Decision{Action: "rewrite", Command: self + " exec -- " + ShellQuote(argv), Reason: "explicit shell argv captured without rewriting its script"}
+			}
+		}
+	}
 	return Decision{Action: "allow"}
+}
+
+// Idempotence depends on the executable, not mentions of bound in arguments.
+func isBoundExecutable(executable, self string) bool {
+	if filepath.Clean(executable) == filepath.Clean(self) {
+		return true
+	}
+	name := filepath.Base(executable)
+	if isWindows {
+		name = strings.ToLower(executable[strings.LastIndexAny(executable, `/\`)+1:])
+	}
+	return name == "bound" || name == "bound.exe"
 }
 
 func isLogRead(name string, argv []string) bool {

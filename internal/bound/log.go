@@ -140,7 +140,7 @@ func Log(args []string, w io.Writer) int {
 		}
 		preview := original
 		if len(preview) > 400 {
-			preview = preview[:400] + " …"
+			preview = bytePrefix(preview, 400) + " …"
 			shortened = true
 		}
 		current := row{lineNumber, preview}
@@ -170,9 +170,11 @@ func Log(args []string, w io.Writer) int {
 		}
 	}
 	if len(label) > 160 {
-		label = label[:160] + "…"
+		label = bytePrefix(label, 160) + "…"
 	}
-	e := newEnvelope(l.RunChars * 2)
+	e := newEnvelope(l.RunChars)
+	e.setSource(path)
+	e.setNext(ShellQuote([]string{"bound", "read", path, "--bytes", fmt.Sprintf("1:%d", max(1, min(int(size), 1024)))}))
 	hdr := fmt.Sprintf("[bound log] %s lines=%d bytes=%s shown=%d selected_total=%d scan_complete=%v", label, total, Human(size), len(keep), selectedTotal, s.Err() == nil)
 	if rx != nil {
 		hdr += fmt.Sprintf(" grep=%q matched=%d", flags["grep"], matched)
@@ -191,7 +193,6 @@ func Log(args []string, w io.Writer) int {
 		hdr += " " + tsStatus
 	}
 	e.line(hdr)
-	e.raw(fmt.Sprintf("full: %s\n", path))
 	if tsHint != "" {
 		e.line(tsHint)
 	}

@@ -7,8 +7,8 @@ Linux, macOS, Windows.
 shell) and the commands it runs. Command execution retains full merged stdout/stderr
 and a separate termination record; file views link to the original source. Bounded
 envelopes select evidence without deleting its source. Omitted text and incomplete
-scans are explicit. A pre-tool hook rewrites heavy shell
-commands transparently. Two skills teach the agent the protocol: `bound` (targeted exploration, bounded output,
+scans are explicit. A pre-tool hook rewrites supported simple shell
+commands; it is not a universal host output interceptor. Two skills teach the agent the protocol: `bound` (targeted exploration, bounded output,
 proportionate verification) and `proto` (token-frugal HTML prototyping).
 
 ## Quick start
@@ -64,6 +64,8 @@ verification held constant; assess result quality as well.
 
 ```text
 bound run    [--timeout 10m] [--lines 60] [-c] [--stamp] -- <cmd...>
+bound exec   -- <cmd...>                   # raw argv, no added timeout/environment changes
+bound capture [--exit N]                  # raw stdin, producer exit unknown unless supplied
 bound grep   [-n 100] [-i] [-w] [-F] [-t ext] [-g glob] <pattern> [paths]
 bound read   <file> [A:B] [--outline] [--full] [--grep RE | --query TEXT -k 10] [-C 3] [--bytes A:B]
 bound diff   [git-diff args] [-- paths]
@@ -103,6 +105,25 @@ command output is printed verbatim within the envelope budget and always retaine
 
 `bound run` and execution through `bound log -- <cmd>` retain `<spill>.meta.json`
 with exit, timeout reason and duration. A normal exit 124 is distinct from a timeout.
+
+For arbitrary noninteractive output, use `bound exec -- python3 script.py` or
+`bound exec -- /bin/bash -c 'first_command; second_command'`. Choose the shell
+explicitly. A script file can contain heredocs, pipelines and substitutions without
+rewriting their contents. The command runs to completion even after output exceeds
+the display budget. Full merged stdout/stderr and a termination record are retained;
+the first receipt gives the live artifact path while the process is still running.
+The receipt plus final preview share one byte budget across all polling reads.
+This mode redirects output and waits for its producers to close it; use native tools
+for interactive terminals. It does not add a timeout or change the environment.
+
+`bound capture < results.jsonl` retains any input, including a combined batch of
+results, and prints a byte-bounded head/tail preview without scanning the whole
+artifact for summaries. `exit=unknown` / JSON `exit: null` is intentional: a pipe
+cannot reveal the upstream exit status. Prefer `bound exec` for commands, or supply
+an actually recorded status with `--exit N`. Raw spills are private files (0600).
+Capture metadata `complete` describes retained bytes, not whether the producer
+succeeded; preview errors are reported separately. Capture/persistence failures
+return 2, otherwise a known producer status is returned unchanged.
 `bound log --profile` replaces the tail with a bounded summary of *when* the selected
 lines arrived, for a day of logs without reading it: counts per bin (auto width or
 `--bin`), lines collapsed into logical events (`--gap`, default 100ms, because one
@@ -149,6 +170,8 @@ Soft defaults, hard caps; override soft values with `BOUND_*` env vars.
 | Kind | Soft | Hard | Env |
 |------|------|------|-----|
 | run envelope | 60 lines | 12 KB | `BOUND_RUN_LINES`, `BOUND_RUN_CHARS` |
+| all data envelopes | 12,000 UTF-8 bytes, including metadata | 12,000 bytes | `BOUND_RUN_CHARS` (minimum 1024) |
+| raw leaf-tool hook fallback | 2000 tokens | 2000 tokens | `BOUND_TOOL_OUTPUT_TOKENS` |
 | grep | 100 matches | 500 | `BOUND_GREP_MAX` |
 | read | ≤500 lines full | >2000 needs a range | `BOUND_READ_SOFT`, `BOUND_READ_HARD` |
 | diff | 800 lines | 5000 | `BOUND_DIFF_SOFT` |
@@ -159,6 +182,12 @@ Soft defaults, hard caps; override soft values with `BOUND_*` env vars.
 | log profile | 24 bins, fit on last 50k events | 60, 200k | `BOUND_PROFILE_BINS`, `BOUND_PROFILE_FIT` |
 | spill dir | `$TMPDIR/bound` | | `BOUND_DIR` |
 
+The byte cap applies to bound's data envelopes (`exec`, `capture`, `run`, `read`,
+`grep`, `diff`, `log`, `tree`), including long single lines. Hook control JSON is
+exempt: truncating `updatedInput` would corrupt the command. Native host framing,
+installation/status output and unrelated tools are outside this cap. A token
+fallback is neither an exact byte cap nor full-output retention.
+
 ## What the hook does
 
 Rewrites only **simple** commands (no pipes, redirects, substitutions, globs, `&&`).
@@ -166,6 +195,8 @@ Anything else passes through untouched: rewriting compound commands is where oth
 broke commands and caused retry turns.
 
 - `go test`, `pytest`, `npm test`, `cargo test`, `make`, `docker build`, `rg`, `find`, … → `bound run --`
+- On POSIX, simple noninteractive Python invocations and explicitly named shell
+  `-c`/`-lc` commands → `bound exec --`, preserving argv and full raw output.
 - `go test -v ./...` → `-v` dropped (repo-wide verbose adds nothing; failures still shown)
 - `kubectl logs`, `docker logs`, `journalctl` without a bound → `--tail=300` / `-n 300` added;
   `kubectl logs` / `docker logs` without timestamps → `--timestamps` / `-t` added, so the
@@ -182,8 +213,11 @@ Host notes:
   cloud agents; user-level is not.
 - Claude Code: `~/.claude/settings.json` `PreToolUse`. Keep one dispatcher hook per tool;
   sibling hooks silently drop `updatedInput`.
-- Codex: `~/.codex/hooks.json` `PreToolUse` on `Bash`. Codex reads files through the shell,
-  so `cat` rewriting covers reads. Run `/hooks` once to trust the hook.
+- Codex: `~/.codex/hooks.json` `PreToolUse` on `Bash` and supported raw leaf aliases.
+  `init` migrates only bound's entry, preserving other hooks. Codex 0.153.4 emits
+  canonical `Bash/{command}`; raw aliases using `cmd/workdir` are compatibility
+  support, not evidence that the native host emits them. Run `/hooks` to inspect
+  activation/trust. See [the verified integration boundary](docs/codex-output-boundary.md).
 - Others (Gemini CLI, OpenCode, cloud sandboxes): commit the project hooks and the
   `AGENTS.md` section, install the binary in the environment; the agent calls `bound` directly.
 - Windows: same files under `%USERPROFILE%`; hook commands carry the quoted `bound.exe`
@@ -239,6 +273,9 @@ savings. No provider telemetry is collected by this CLI.
 - Token-count enforcement (the 150k/180k stop). No host exposes per-turn context size to a
   hook; only Cursor's `preCompact` reports it, at compaction time. Keep that as a prompt rule.
 - Lossy compression of arbitrary output.
+- Claiming a universal 12 KB cap from a skill or PreToolUse hook. Native
+  `functions.exec`/`wait`/`notify` need a host output adapter for shared capture
+  and a whole-cell budget; manually using `capture` is a cooperative protocol.
 - An MCP server (would add a static tool manifest to every turn).
 
 ## Development

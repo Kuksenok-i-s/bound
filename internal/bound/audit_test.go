@@ -222,7 +222,7 @@ func TestByteRangesRecoverExactTailOfLongLine(t *testing.T) {
 	if code := Read([]string{path, "--bytes", "701:713"}, &out); code != 0 {
 		t.Fatal(code)
 	}
-	if !strings.HasSuffix(out.String(), "TAIL_EVIDENCE") {
+	if !strings.Contains(out.String(), "\nTAIL_EVIDENCE\nnext: ") || strings.Contains(out.String(), "truncated=true") {
 		t.Fatal(out.String())
 	}
 }

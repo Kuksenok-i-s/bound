@@ -1,7 +1,5 @@
-// Command bound keeps tool output inside a fixed budget so that coding agents
-// (Cursor, Claude Code, Codex, ...) never ingest unbounded shell output, search
-// results, files, diffs or logs. Every subcommand prints a bounded envelope and
-// writes the full artifact to disk for targeted follow-up reads.
+// Command bound retains captured output and bounds data views for coding agents.
+// Hook coverage depends on the host protocol; opaque host output is not intercepted.
 package main
 
 import (
@@ -18,6 +16,8 @@ const usage = `bound %s - bounded tool output for coding agents
 usage: bound <command> [flags] [args]
 
   run   [--timeout D] [--lines N] [-c] [--stamp] -- <cmd...>   run a command; envelope + spill file
+  exec  -- <cmd...>                                    raw noninteractive argv; no added timeout
+  capture [--exit N]                                   retain stdin; bounded byte preview
   grep  [-n N] [-i] [-t ext] [-g glob] <pattern> [paths]   bounded search (rg/grep)
   read  <file> [A:B] [--outline] [--full] [--grep RE | --query TEXT -k N] [-C N] [--bytes A:B]
   diff  [git-diff args] [-- paths]                     --stat first, per-file on request
@@ -31,7 +31,8 @@ usage: bound <command> [flags] [args]
   doctor                                               verify install: binary, hooks, skills, tools
   version
 
-env: BOUND_DIR (spill dir, default $TMPDIR/bound), BOUND_RUN_LINES, BOUND_GREP_MAX,
+env: BOUND_DIR (spill dir, default $TMPDIR/bound), BOUND_RUN_LINES, BOUND_RUN_CHARS,
+     BOUND_TOOL_OUTPUT_TOKENS, BOUND_GREP_MAX,
      BOUND_READ_SOFT, BOUND_READ_HARD, BOUND_DIFF_SOFT, BOUND_LOG_TAIL, BOUND_TREE_MAX,
      BOUND_QUERY_MAX, BOUND_EVENT_MAX, BOUND_PROFILE_BINS, BOUND_PROFILE_FIT
 `
@@ -49,6 +50,10 @@ func main() {
 		code = bound.Doctor(args, os.Stdout)
 	case "run":
 		code = bound.Run(args, os.Stdout)
+	case "exec":
+		code = bound.Exec(args, os.Stdout)
+	case "capture":
+		code = bound.Capture(args, os.Stdin, os.Stdout)
 	case "grep":
 		code = bound.Grep(args, os.Stdout)
 	case "read":

@@ -47,7 +47,7 @@ func Run(args []string, w io.Writer) int {
 	e := newEnvelope(l.RunChars)
 	display := ShellQuote(argv)
 	if len(display) > 160 {
-		display = display[:160] + "…"
+		display = bytePrefix(display, 160) + "…"
 	}
 	e.linef("[bound run] %s", display)
 	status := fmt.Sprintf("exit=%d lines=%d bytes=%s (%s) time=%s", exit, total, Human(size), Tokens(size), dur)
@@ -59,7 +59,7 @@ func Run(args []string, w io.Writer) int {
 	}
 	tsStatus, tsHint := captured.timestampsNote()
 	e.line(status + " " + tsStatus)
-	e.raw(fmt.Sprintf("full: %s\n", path))
+	e.setSource(path)
 	e.raw(fmt.Sprintf("status: %s.meta.json\n", path))
 	if tsHint != "" && total > lines {
 		e.line(tsHint)
