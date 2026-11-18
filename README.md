@@ -125,15 +125,14 @@ Capture metadata `complete` describes retained bytes, not whether the producer
 succeeded; preview errors are reported separately. Capture/persistence failures
 return 2, otherwise a known producer status is returned unchanged.
 `bound log --profile` replaces the tail with a bounded summary of *when* the selected
-lines arrived, for a day of logs without reading it: counts per bin (auto width or
-`--bin`), lines collapsed into logical events (`--gap`, default 100ms, because one
-event usually writes several lines), inter-arrival percentiles, bin dispersion
-(Fano factor) and an exponential-kernel Hawkes fit. The verdict line distinguishes a
-periodic timer or retry loop, multi-line duplicates, an externally driven
-non-stationary rate, a self-exciting cascade (branching ratio = share of events
-triggered by a prior one, decay = how long one event raises the risk), and a
-Poisson-like source where a per-bin threshold suffices. Thresholds are heuristic and
-the fitted parameters are printed alongside, so the verdict can be checked.
+lines arrived: counts per bin (auto width or `--bin`), lines collapsed into logical
+events (`--gap`, default 100ms), inter-arrival percentiles, bin dispersion (Fano
+factor) and an exponential-kernel Hawkes fit gated by a likelihood-ratio test.
+Quantised timestamps (e.g. 1s syslog) are detected and cannot invent fake
+periodicity below 3×resolution. The verdict is a map, not a finding: periodic →
+timer/retry; inconclusive/gap → lower `--gap`; clustered (load vs cascade) → read
+the bins; cascade → events *consistent with* a prior one; poisson-like → a per-bin
+threshold is enough. Treat parameters on the `hawkes` line as the evidence.
 
 Captured commands (`bound run`, `bound log -- <cmd>`) report `timestamps=N/M`: how many
 lines began with a recognised timestamp. With none, a hint names the fix: the tool's own
@@ -160,6 +159,10 @@ is identical; identifiers split at underscores, while code/number tokens remain.
 Ranking does not establish event severity or prove readiness. A missing ranked
 result is not evidence of absence. Detected size/mtime, pathname identity or line-count changes during ranking report
 an incomplete result; retry against a stable file.
+For captured output, `ranking_scope` distinguishes the primary spill from its retained tail and
+`ranking_incomplete=true` means part of the original stream is permanently unavailable. Follow
+`next_tail` to run the same query against the tail; `ranking_truncated` only means that top-k
+omitted additional matches.
 Outlines (`bound read` on big files): ~20 languages via regex, `ctags` when installed,
 plus HTML/Pug structure (headings, landmarks, forms, templates, ids).
 
@@ -180,7 +183,17 @@ Soft defaults, hard caps; override soft values with `BOUND_*` env vars.
 | BM25 results | 10 | 50 | `BOUND_QUERY_MAX` |
 | event templates | 40 | 200 | `BOUND_EVENT_MAX` |
 | log profile | 24 bins, fit on last 50k events | 60, 200k | `BOUND_PROFILE_BINS`, `BOUND_PROFILE_FIT` |
-| spill dir | `$TMPDIR/bound` | | `BOUND_DIR` |
+| spill dir | `$XDG_STATE_HOME/bound` or `~/.local/state/bound`, else `$TMPDIR/bound-<user>` | | `BOUND_DIR` |
+| spill size | 512 MiB / artifact, 2 GiB / dir, 7 day keep | | `BOUND_SPILL_MAX`, `BOUND_DIR_MAX`, `BOUND_KEEP_DAYS` |
+| log source limit | 5000 lines | | `BOUND_LOG_SOURCE_LINES` |
+
+When a command exceeds `BOUND_SPILL_MAX`, the primary spill is capped and a lazily created
+on-disk ring retains up to 64 GiB of the latest diverted bytes in `<spill>.tail.log`; it does
+not preallocate that memory. Envelopes reserve `source_truncated=true`, `source_complete`,
+original/primary/retained/missing byte counts, the tail path, and a `next_tail` command.
+`source_complete=true` means the primary and tail together retain the entire original stream;
+display truncation is reported separately. The independent `BOUND_DIR_MAX` cleanup limit still
+applies and must be increased when retaining multi-GiB captures.
 
 The byte cap applies to bound's data envelopes (`exec`, `capture`, `run`, `read`,
 `grep`, `diff`, `log`, `tree`), including long single lines. Hook control JSON is
@@ -192,20 +205,18 @@ fallback is neither an exact byte cap nor full-output retention.
 
 Rewrites only **simple** commands (no pipes, redirects, substitutions, globs, `&&`).
 Anything else passes through untouched: rewriting compound commands is where other tools
-broke commands and caused retry turns.
+broke commands and caused retry turns. The hook never changes what a command selects;
+wrappers keep the original argv after `--`.
 
-- `go test`, `pytest`, `npm test`, `cargo test`, `make`, `docker build`, `rg`, `find`, … → `bound run --`
-- On POSIX, simple noninteractive Python invocations and explicitly named shell
-  `-c`/`-lc` commands → `bound exec --`, preserving argv and full raw output.
-- `go test -v ./...` → `-v` dropped (repo-wide verbose adds nothing; failures still shown)
-- `kubectl logs`, `docker logs`, `journalctl` without a bound → `--tail=300` / `-n 300` added;
-  `kubectl logs` / `docker logs` without timestamps → `--timestamps` / `-t` added, so the
-  source's own clock drives `bound log --since` and `--profile`
-- `git diff` → `bound diff`; `git log` without a count → `-n 20`; `git status` → `--short --branch`
-- `cat <file>` → `bound read <file>`; bare `find .` → `bound tree .`
-- host `Grep` tool without `head_limit` → `head_limit=100` (Cursor, Claude Code)
-- host `Read` tool on a file > 2000 lines without offset/limit → denied, with an outline
-  and the exact ranged command to run instead
+- Finite noisy commands (`go test`, `pytest`, `npm test`, `cargo test`, `make`, `rg`, …) → `bound run --`
+- Long-lived commands (`npm run dev`, `go run`, `cargo run`, `npx …`, `make serve`) → `bound exec --` (no timeout)
+- Follow/watch/interactive (`-f`, `-w`, `docker compose up`, `kubectl exec`, `terraform apply`) → left unchanged
+- `FOO=1` / `time` stay in front of `bound`; `timeout` / `env` stay inside the captured argv
+- `journalctl` / `kubectl logs` / `docker logs` without a selector may get a disclosed line limit (`-n 5000` / `--tail=5000`) via `bound run --note '…' -- …`; the envelope prints `hook:` and `source_limited:`
+- `git diff` (without an explicit format flag) → `bound diff`; bare/format-only `git log` → `-n 50` inserted at index 2; `git status` left unchanged
+- `cat <file>` → `bound read <file>`; bare `find` / `find .` → `bound tree`; `find` with predicates → `bound run -- find …`
+- host `Grep` tool: `head_limit` only for `output_mode=content` (or absent)
+- host `Read` tool: skips binaries/PDF/images; denies oversized text without a range
 
 Host notes:
 
@@ -286,6 +297,14 @@ make release             # cross-builds into dist/
 ```
 
 Standard library only. See `AGENTS.md` for the rules agents follow in this repo.
+
+## Behaviour changes
+
+- Hook preserves argv; no longer drops `go test -v` or rewrites `git status --short`.
+- Log-source limits are disclosed (`source_limited:`) and larger (5000); follow/watch commands are not wrapped.
+- Spills default to the user state directory (0700), not world-readable `/tmp/bound`.
+- Envelopes distinguish `view=partial` (requested filter/range) from `truncated=true` (budget cut).
+- Profile verdicts require a significance gate and hedge cascade vs changing load.
 
 ## License
 

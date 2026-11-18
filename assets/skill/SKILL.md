@@ -59,13 +59,15 @@ Reduce what enters context while retaining the evidence required to finish.
   execution via `bound log -- <cmd>` retains output and child termination status.
 - For a long log, profile before reading: `bound log <file> --grep RE --profile`.
   The `--- profile` section describes *when* matching lines arrived (rate per bin,
-  lines collapsed into events, inter-arrival spread, a Hawkes fit) and ends with a
-  heuristic `verdict:`. Treat it as a map, not a finding: it says where and in what
-  shape the events are, never why. Periodic → a timer or retry loop, read one cycle.
-  Duplicates → raise `--gap`. Non-stationary → read the bins, ignore the fit.
-  Cascade → read the first events of a burst, the rest are consequences.
-  Poisson-like → a per-bin threshold is enough. Verify the parameters printed on the
-  `hawkes` line before quoting the verdict, and narrow with `--since`/`--grep`.
+  lines collapsed into events, inter-arrival spread, a gated Hawkes fit) and ends
+  with a heuristic `verdict:`. Treat it as a map, not a finding. Periodic → timer
+  or retry. Inconclusive / lower `--gap` → collapse ate the signal. Clustered
+  (load vs cascade) → read the bins. Cascade → events consistent with a prior one.
+  Poisson-like → a per-bin threshold is enough. Check `resolution=` and the
+  `hawkes` parameters before quoting the verdict; narrow with `--since`/`--grep`.
+- `view=partial` means a requested range/tail/filter; `truncated=true` means the
+  budget cut something you asked for. `source_limited:` means the hook capped the
+  log source — the spill is not the full journal.
 - Captured output reports `timestamps=N/M`. At 0/M, time-based views need the tool's
   own timestamp flag (preferred; the hook adds `docker -t`, `kubectl --timestamps`) or
   `--stamp` for live streams only: it records when bound received a line, so buffered

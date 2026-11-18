@@ -15,13 +15,20 @@ concurrency:
 
 jobs:
   check:
-    name: Check Go ${{ matrix.go }}
-    runs-on: ubuntu-latest
+    name: Check Go ${{ matrix.go }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
         go: ['1.22.x', 'stable']
+        exclude:
+          # Keep the matrix small: full Go matrix only on Ubuntu.
+          - os: macos-latest
+            go: '1.22.x'
+          - os: windows-latest
+            go: '1.22.x'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,7 +43,12 @@ jobs:
           set -euo pipefail
           test -z "$(gofmt -l .)"
           go vet ./...
-          go test -race ./...
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            go test -race ./...
+            go test ./internal/bound/ -run=FuzzSimpleArgv -fuzz=FuzzSimpleArgv -fuzztime=10s
+          else
+            go test ./...
+          fi
 
   build:
     name: Package binaries and sources

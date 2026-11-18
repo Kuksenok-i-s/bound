@@ -28,6 +28,11 @@ func TestBoundAuditHelper(t *testing.T) {
 	case "exit124":
 		io.WriteString(os.Stdout, "NORMAL_EXIT\n")
 		os.Exit(124)
+	case "spill":
+		io.WriteString(os.Stdout, "HEAD_EVIDENCE\n")
+		io.WriteString(os.Stdout, strings.Repeat("MIDDLE_", 128))
+		io.WriteString(os.Stdout, "\nTAIL_EVIDENCE\n")
+		os.Exit(7)
 	case "timeout":
 		io.WriteString(os.Stdout, "PREFIX\n")
 		time.Sleep(5 * time.Second)
@@ -60,14 +65,23 @@ func isolatedAudit(t *testing.T) string {
 func readCapture(t *testing.T, dir string) ([]byte, capture) {
 	t.Helper()
 	files, err := filepath.Glob(filepath.Join(dir, "*.log"))
-	if err != nil || len(files) != 1 {
-		t.Fatalf("raw artifacts: %v %v", files, err)
-	}
-	raw, err := os.ReadFile(files[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, err := os.ReadFile(files[0] + ".meta.json")
+	primary := files[:0]
+	for _, path := range files {
+		if !strings.HasSuffix(path, ".tail.log") {
+			primary = append(primary, path)
+		}
+	}
+	if len(primary) != 1 {
+		t.Fatalf("raw artifacts: %v", files)
+	}
+	raw, err := os.ReadFile(primary[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := os.ReadFile(primary[0] + ".meta.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +122,211 @@ func TestExecutionRetainsRawStreamsAndNonzeroExit(t *testing.T) {
 				t.Fatalf("kind=%s exit=%d raw=%q metadata=%+v", kind, code, raw, c)
 			}
 		})
+	}
+}
+
+func TestSpillCapAccountingAndDisclosure(t *testing.T) {
+	for _, kind := range []string{"run", "log"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := isolatedAudit(t)
+			t.Setenv("BOUND_SPILL_MAX", "32")
+			t.Setenv("BOUND_RUN_CHARS", "1024")
+			var out bytes.Buffer
+			args := helperArgs("spill")
+			code := 0
+			if kind == "run" {
+				code = Run(args, &out)
+			} else {
+				code = Log(append([]string{"--tail", "2"}, args...), &out)
+			}
+			raw, c := readCapture(t, dir)
+			tail, err := os.ReadFile(c.TailPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "HEAD_EVIDENCE\n" + strings.Repeat("MIDDLE_", 128) + "\nTAIL_EVIDENCE\n"
+			if code != 7 || string(append(raw, tail...)) != want {
+				t.Fatalf("kind=%s exit=%d retained bytes differ", kind, code)
+			}
+			if out.Len() > 1024 {
+				t.Fatalf("kind=%s envelope bytes=%d", kind, out.Len())
+			}
+			if !c.SourceTruncated || !c.SourceComplete || c.OriginalBytes != int64(len(want)) || c.PrimaryBytes != 32 || c.RetainedBytes != int64(len(want)) || c.MissingBytes != 0 {
+				t.Fatalf("source accounting: %+v", c.sourceInfo)
+			}
+			nextTail := "next_tail: " + ShellQuote([]string{"bound", "read", c.TailPath, "--bytes", "1:1024"})
+			for _, text := range []string{"source_truncated=true", "source_complete=true", "original_bytes=", "primary_bytes=32", "retained_bytes=", "missing_bytes=0", "tail: " + c.TailPath, nextTail} {
+				if !strings.Contains(out.String(), text) {
+					t.Fatalf("kind=%s lost %q:\n%s", kind, text, out.String())
+				}
+			}
+		})
+	}
+}
+
+func TestSpillGuardReportsPermanentlyMissingBytes(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "spill-*.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	guard := newSpillGuard(f, 16)
+	guard.tailLimit = 32
+	payload := bytes.Repeat([]byte("abc"), 40)
+	if _, err := guard.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.closeTail(); err != nil {
+		t.Fatal(err)
+	}
+	info := guard.sourceInfo(nil)
+	if !info.SourceTruncated || info.SourceComplete || info.OriginalBytes != 120 || info.PrimaryBytes != 16 || info.RetainedBytes != 48 || info.MissingBytes != 72 {
+		t.Fatalf("source accounting: %+v", info)
+	}
+}
+
+func TestSpillGuardUsesLazy64GiBDiskRing(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "spill-*.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	guard := newSpillGuard(f, 16)
+	if guard.tailLimit != 64<<30 || guard.ringFile != nil {
+		t.Fatalf("tail limit=%d ring_file=%v", guard.tailLimit, guard.ringFile)
+	}
+	if _, err := guard.Write([]byte("small")); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.closeTail(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(guard.tailPath); !os.IsNotExist(err) {
+		t.Fatalf("tail created without overflow: %v", err)
+	}
+}
+
+func TestSpillGuardTailRingExactBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"exact", 33}, {"overflow", 34}} {
+		t.Run(tc.name, func(t *testing.T) {
+			size := tc.size
+			f, err := os.CreateTemp(t.TempDir(), "spill-*.log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			guard := newSpillGuard(f, 1)
+			guard.tailLimit = 32
+			payload := bytes.Repeat([]byte("abcd"), 9)[:size]
+			if _, err := guard.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := guard.closeTail(); err != nil {
+				t.Fatal(err)
+			}
+			tail, err := os.ReadFile(guard.tailPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(tail, payload[len(payload)-32:]) {
+				t.Fatalf("tail differs at size %d", size)
+			}
+			info := guard.sourceInfo(nil)
+			wantMissing := int64(size - 33)
+			if info.MissingBytes != wantMissing || info.SourceComplete != (wantMissing == 0) {
+				t.Fatalf("source accounting: %+v", info)
+			}
+			if _, err := os.Stat(guard.ringPath); !os.IsNotExist(err) {
+				t.Fatalf("temporary ring remains: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadLegacySpillSourceInfo(t *testing.T) {
+	dir := t.TempDir()
+	primary := filepath.Join(dir, "capture.log")
+	if err := os.WriteFile(primary, []byte("HEAD"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(primary+".tail.log", []byte("TAIL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{"output": primary, "bytes": 4, "complete": true, "spill_truncated": true, "dropped_bytes": 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(primary+".meta.json", data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info := loadSourceInfo(primary)
+	if info.Scope != "primary_spill" || info.SourceComplete || info.OriginalBytes != 16 || info.RetainedBytes != 8 || info.MissingBytes != 8 {
+		t.Fatalf("legacy source accounting: %+v", info)
+	}
+	if tailInfo := loadSourceInfo(primary + ".tail.log"); tailInfo.Scope != "retained_tail" || tailInfo.MissingBytes != 8 {
+		t.Fatalf("legacy tail accounting: %+v", tailInfo)
+	}
+}
+
+func TestBM25SpillScopeAndTailFollowup(t *testing.T) {
+	dir := isolatedAudit(t)
+	t.Setenv("BOUND_SPILL_MAX", "32")
+	var runOut bytes.Buffer
+	if code := Run(helperArgs("spill"), &runOut); code != 7 {
+		t.Fatal(code)
+	}
+	_, c := readCapture(t, dir)
+	var out bytes.Buffer
+	if code := Read([]string{c.Path, "--query", "TAIL"}, &out); code != 0 {
+		t.Fatal(code, out.String())
+	}
+	nextTail := "next_tail: " + ShellQuote([]string{"bound", "read", c.TailPath, "--query", "TAIL", "-k", "10", "-C", "3"})
+	for _, text := range []string{"ranking_scope=primary_spill ranking_incomplete=false", "matches=0", nextTail} {
+		if !strings.Contains(out.String(), text) {
+			t.Fatalf("primary query lost %q:\n%s", text, out.String())
+		}
+	}
+	out.Reset()
+	if code := Read([]string{c.TailPath, "--query", "TAIL_EVIDENCE"}, &out); code != 0 {
+		t.Fatal(code, out.String())
+	}
+	for _, text := range []string{"ranking_scope=retained_tail ranking_incomplete=false", "matches=1", "TAIL_EVIDENCE"} {
+		if !strings.Contains(out.String(), text) {
+			t.Fatalf("tail query lost %q:\n%s", text, out.String())
+		}
+	}
+}
+
+func TestBM25ReportsPermanentlyIncompleteSource(t *testing.T) {
+	dir := t.TempDir()
+	primary := filepath.Join(dir, "capture.log")
+	tail := primary + ".tail.log"
+	if err := os.WriteFile(primary, []byte("HEAD_ONLY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tail, []byte("TAIL_ONLY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := capture{Path: primary, Bytes: 10, Complete: true, SpillTrunc: true, DroppedBytes: 100}
+	c.sourceInfo = sourceInfo{SourceTruncated: true, SourceComplete: false, OriginalBytes: 110, PrimaryBytes: 10, RetainedBytes: 20, MissingBytes: 90, TailPath: tail}
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(primary+".meta.json", data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if code := Read([]string{primary, "--query", "absent"}, &out); code != 0 {
+		t.Fatal(code, out.String())
+	}
+	for _, text := range []string{"source_complete=false", "missing_bytes=90", "ranking_scope=primary_spill ranking_incomplete=true", "no matches for query terms in complete scan of primary_spill"} {
+		if !strings.Contains(out.String(), text) {
+			t.Fatalf("query lost %q:\n%s", text, out.String())
+		}
 	}
 }
 
@@ -197,7 +416,7 @@ func TestBM25BigramsRankingLimitsAndContextPointers(t *testing.T) {
 	if code := Read([]string{path, "--query", "connection refused", "-k", "1", "-C", "1"}, &out); code != 0 {
 		t.Fatal(code)
 	}
-	for _, want := range []string{"matches=2 returned=1 truncated=true", "line=2 score=", "1:3"} {
+	for _, want := range []string{"matches=2 returned=1 ranking_truncated=true", "ranking_scope=file ranking_incomplete=false", "line=2 score=", "1:3"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %q: %s", want, out.String())
 		}
@@ -364,7 +583,7 @@ func TestLogTailHasBoundedContextAndExactCounts(t *testing.T) {
 	if code := Log([]string{path, "--grep", "ERROR", "-C", "1", "--tail", "3"}, &out); code != 0 {
 		t.Fatal(code)
 	}
-	for _, want := range []string{"shown=3 selected_total=5 scan_complete=true", "matched=2", "middle\nERROR second\nend\n", "truncated=true"} {
+	for _, want := range []string{"shown=3 selected_total=5 scan_complete=true", "matched=2", "middle\nERROR second\nend\n", "view=partial"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("lost %q: %s", want, out.String())
 		}

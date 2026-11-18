@@ -19,13 +19,14 @@ const codexHookMatcher = "^(Bash|bash|Shell|shell|exec_command|write_stdin|funct
 // User-level by default; --project writes into the current repository so the
 // same guardrails travel with the repo (cloud agents load project hooks).
 func Init(args []string, w io.Writer) int {
-	flags, _, _ := parseFlags(args, "project", "no-skills", "agents-md", "dry-run")
+	flags, _, _ := parseFlags(args, "project", "no-skills", "agents-md", "dry-run", "remove")
 	agent := flags["agent"]
 	if agent == "" {
 		agent = "all"
 	}
 	dry := flags["dry-run"] == "true"
 	project := flags["project"] == "true"
+	remove := flags["remove"] == "true"
 	self := quoteForHook(Self())
 	home, _ := os.UserHomeDir()
 	cwd, _ := os.Getwd()
@@ -40,6 +41,10 @@ func Init(args []string, w io.Writer) int {
 	report := func(format string, a ...any) { fmt.Fprintf(w, format+"\n", a...) }
 	failed := 0
 
+	if remove {
+		return initRemove(want, base, dry, report, flags["no-skills"] == "true")
+	}
+
 	if want("cursor") {
 		path := filepath.Join(base(".cursor"), "hooks.json")
 		entry := map[string]interface{}{"command": self + " hook cursor", "matcher": "Shell|Read|Grep"}
@@ -48,7 +53,7 @@ func Init(args []string, w io.Writer) int {
 				doc["version"] = 1
 			}
 			hooks := ensureMap(doc, "hooks")
-			hooks["preToolUse"] = appendUnique(hooks["preToolUse"], entry, "bound hook cursor")
+			hooks["preToolUse"] = upsertMarkerHook(hooks["preToolUse"], entry, "bound hook cursor")
 		})
 		failed += done(report, "cursor hooks", path, err, dry)
 	}
@@ -60,7 +65,7 @@ func Init(args []string, w io.Writer) int {
 		}
 		err := mergeJSON(path, dry, func(doc map[string]interface{}) {
 			hooks := ensureMap(doc, "hooks")
-			hooks["PreToolUse"] = appendUnique(hooks["PreToolUse"], entry, "bound hook claude")
+			hooks["PreToolUse"] = upsertMarkerHook(hooks["PreToolUse"], entry, "bound hook claude")
 		})
 		failed += done(report, "claude hooks", path, err, dry)
 	}
@@ -223,25 +228,152 @@ func isCodexBoundHook(hook map[string]interface{}, currentCommand string) bool {
 
 func mergeJSON(path string, dry bool, mutate func(map[string]interface{})) error {
 	doc := map[string]interface{}{}
+	mode := os.FileMode(0o644)
 	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) > 0 {
-		if err := json.Unmarshal(b, &doc); err != nil {
+		if info, statErr := os.Stat(path); statErr == nil {
+			mode = info.Mode().Perm()
+		}
+		dec := json.NewDecoder(strings.NewReader(string(b)))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
 			return fmt.Errorf("existing file is not valid JSON: %w", err)
 		}
 	}
 	mutate(doc)
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
+	var buf strings.Builder
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(doc); err != nil {
 		return err
 	}
-	return writeFile(path, append(out, '\n'), dry)
+	return writeFileMode(path, []byte(buf.String()), mode, dry)
 }
 
 func writeFile(path string, content []byte, dry bool) error {
+	return writeFileMode(path, content, 0o644, dry)
+}
+
+func writeFileMode(path string, content []byte, mode os.FileMode, dry bool) error {
 	if dry {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, content, 0o644)
+	if _, err := os.Stat(path); err == nil {
+		_ = os.Rename(path, path+".bak")
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".bound-write-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(content); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// upsertMarkerHook replaces an existing bound hook entry (matched by marker substring)
+// or appends entry. Updates a stale binary path on re-init.
+func upsertMarkerHook(list interface{}, entry map[string]interface{}, marker string) []interface{} {
+	arr, _ := list.([]interface{})
+	out := make([]interface{}, 0, len(arr)+1)
+	replaced := false
+	for _, el := range arr {
+		b, _ := json.Marshal(el)
+		if strings.Contains(string(b), marker) {
+			if !replaced {
+				out = append(out, entry)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, el)
+	}
+	if !replaced {
+		out = append(out, entry)
+	}
+	return out
+}
+
+func initRemove(want func(string) bool, base func(string) string, dry bool, report func(string, ...any), noSkills bool) int {
+	failed := 0
+	if want("cursor") {
+		path := filepath.Join(base(".cursor"), "hooks.json")
+		err := mergeJSON(path, dry, func(doc map[string]interface{}) {
+			hooks := ensureMap(doc, "hooks")
+			hooks["preToolUse"] = removeMarkerHooks(hooks["preToolUse"], "bound hook cursor")
+		})
+		failed += done(report, "cursor hooks remove", path, err, dry)
+	}
+	if want("claude") {
+		path := filepath.Join(base(".claude"), "settings.json")
+		err := mergeJSON(path, dry, func(doc map[string]interface{}) {
+			hooks := ensureMap(doc, "hooks")
+			hooks["PreToolUse"] = removeMarkerHooks(hooks["PreToolUse"], "bound hook claude")
+		})
+		failed += done(report, "claude hooks remove", path, err, dry)
+	}
+	if want("codex") {
+		path := filepath.Join(base(".codex"), "hooks.json")
+		err := mergeJSON(path, dry, func(doc map[string]interface{}) {
+			hooks := ensureMap(doc, "hooks")
+			hooks["PreToolUse"] = removeMarkerHooks(hooks["PreToolUse"], "bound hook codex")
+		})
+		failed += done(report, "codex hooks remove", path, err, dry)
+	}
+	if !noSkills {
+		roots := map[string]string{
+			"cursor": filepath.Join(base(".cursor"), "skills"),
+			"claude": filepath.Join(base(".claude"), "skills"),
+			"codex":  filepath.Join(base(".agents"), "skills"),
+		}
+		for _, a := range []string{"cursor", "claude", "codex"} {
+			if !want(a) {
+				continue
+			}
+			for _, name := range []string{"bound", "proto"} {
+				p := filepath.Join(roots[a], name)
+				if dry {
+					report("would remove skill %s", p)
+					continue
+				}
+				if err := os.RemoveAll(p); err != nil && !os.IsNotExist(err) {
+					failed += done(report, a+" skill remove", p, err, dry)
+				} else {
+					report("ok    %-13s %s", a+" skill remove", p)
+				}
+			}
+		}
+	}
+	if failed > 0 {
+		return 1
+	}
+	return 0
+}
+
+func removeMarkerHooks(list interface{}, marker string) []interface{} {
+	arr, _ := list.([]interface{})
+	out := make([]interface{}, 0, len(arr))
+	for _, el := range arr {
+		b, _ := json.Marshal(el)
+		if strings.Contains(string(b), marker) {
+			continue
+		}
+		out = append(out, el)
+	}
+	return out
 }

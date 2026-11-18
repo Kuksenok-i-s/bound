@@ -154,10 +154,16 @@ func TestRewriteRawCoverageSkipsInteractiveAndAmbiguousCommands(t *testing.T) {
 		"python", "python3", "python3 -", "python3 -i script.py", "python3 -qi script.py", "python3 --inspect script.py",
 		"bash -ic 'echo hi'", "bash -lic 'echo hi'", "sh script.sh", "fish -c 'echo hi'",
 		"python3 <<'PY'\nprint('hi')\nPY", "python3 script.py | cat", `python3 -c "$CODE"`,
-		"time python3 script.py", "env python3 script.py",
 	} {
 		if got := RewriteShell(command, "", DefaultLimits()); got.Action != "allow" {
 			t.Errorf("unsupported/interactive command rewritten: %q => %#v", command, got)
 		}
+	}
+	// time stays outside; env stays inside and classifies the inner command.
+	if got := RewriteShell("time python3 script.py", "", DefaultLimits()); got.Action != "rewrite" || !strings.Contains(got.Command, "exec -- python3 script.py") {
+		t.Errorf("time python3: %#v", got)
+	}
+	if got := RewriteShell("env python3 script.py", "", DefaultLimits()); got.Action != "rewrite" || !strings.Contains(got.Command, "exec -- env python3 script.py") {
+		t.Errorf("env python3: %#v", got)
 	}
 }

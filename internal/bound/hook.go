@@ -122,18 +122,37 @@ func decide(in hookInput, l Limits) (string, map[string]interface{}, string) {
 		if !filepath.IsAbs(path) && in.Cwd != "" {
 			path = filepath.Join(in.Cwd, path)
 		}
+		st, err := os.Stat(path)
+		if err != nil {
+			return "allow", nil, ""
+		}
+		if lookBinaryFile(path, st.Size()) {
+			return "allow", nil, ""
+		}
+		if st.Size() > int64(l.ReadBytesHard) {
+			msg := fmt.Sprintf("bound: %s is %s. Full reads above %s are blocked. Read a range with offset/limit, or run `bound read %s --bytes A:B`.",
+				path, Human(st.Size()), Human(int64(l.ReadBytesHard)), path)
+			return "deny", nil, msg
+		}
 		total, size, err := countLines(path)
-		if err != nil || total <= l.ReadHard {
+		if err != nil {
+			return "allow", nil, ""
+		}
+		if total <= l.ReadHard && size <= int64(l.ReadBytes) {
 			return "allow", nil, ""
 		}
 		ol := outline(path, 80)
-		msg := fmt.Sprintf("bound: %s has %d lines (%s, %s). Full reads above %d lines are blocked. Read a range with offset/limit, or run `bound read %s A:B` / `bound read %s --grep RE`.\nOutline:\n%s",
-			path, total, Human(size), Tokens(size), l.ReadHard, path, path, strings.Join(ol, "\n"))
+		msg := fmt.Sprintf("bound: %s has %d lines (%s, %s). Full reads above %d lines or %s are blocked. Read a range with offset/limit, or run `bound read %s A:B` / `bound read %s --grep RE`.\nOutline:\n%s",
+			path, total, Human(size), Tokens(size), l.ReadHard, Human(int64(l.ReadBytes)), path, path, strings.Join(ol, "\n"))
 		return "deny", nil, msg
 
 	case name == "grep" || name == "grep_search" || name == "search":
 		updated := clone(in.ToolInput)
 		if _, ok := updated["pattern"]; !ok {
+			return "allow", nil, ""
+		}
+		mode, _ := updated["output_mode"].(string)
+		if mode != "" && mode != "content" {
 			return "allow", nil, ""
 		}
 		n := 0
@@ -154,6 +173,36 @@ func decide(in hookInput, l Limits) (string, map[string]interface{}, string) {
 		return "allow", updated, "head_limit bounded"
 	}
 	return "allow", nil, ""
+}
+
+var binaryReadExt = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".pdf": true, ".ipynb": true, ".wasm": true, ".so": true, ".dylib": true,
+	".dll": true, ".exe": true, ".bin": true, ".o": true, ".a": true,
+}
+
+func lookBinaryFile(path string, size int64) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	if binaryReadExt[ext] {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	n := 8 << 10
+	if size < int64(n) {
+		n = int(size)
+	}
+	buf := make([]byte, n)
+	got, _ := f.Read(buf)
+	for _, b := range buf[:got] {
+		if b == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Only known leaf-tool aliases are normalized. In particular, functions.exec is

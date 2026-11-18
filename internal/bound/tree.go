@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -29,6 +28,7 @@ func Tree(args []string, w io.Writer) int {
 	}
 	root = filepath.Clean(root)
 	var out []string
+	var skippedNames []string
 	dirs, files, skipped, shown := 0, 0, 0, 0
 	truncated := false
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -41,16 +41,18 @@ func Tree(args []string, w io.Writer) int {
 		rel, _ := filepath.Rel(root, p)
 		level := strings.Count(rel, string(filepath.Separator))
 		if level >= depth {
-			return nil // shouldn't happen: parents at depth-1 are skipped below
+			return nil
 		}
 		if d.IsDir() {
 			if skip[d.Name()] || (strings.HasPrefix(d.Name(), ".") && flags["all"] != "true") {
 				skipped++
+				if len(skippedNames) < 20 {
+					skippedNames = append(skippedNames, d.Name())
+				}
 				return filepath.SkipDir
 			}
 			dirs++
 			if level == depth-1 {
-				// Last visible level: show the directory with its entry count, don't descend.
 				n := 0
 				if ents, err := os.ReadDir(p); err == nil {
 					n = len(ents)
@@ -80,14 +82,16 @@ func Tree(args []string, w io.Writer) int {
 		fmt.Fprintf(w, "[bound tree] %v\n", err)
 		return 1
 	}
-	sort.Strings(out[:0]) // keep walk order (already sorted by WalkDir)
 	e := newEnvelope(l.RunChars)
 	e.linef("[bound tree] %s depth=%d dirs=%d files=%d shown=%d skipped_dirs=%d truncated=%v", root, depth, dirs, files, shown, skipped, truncated)
+	if len(skippedNames) > 0 {
+		e.line("skipped: " + strings.Join(skippedNames, ", "))
+	}
 	e.lines(out)
 	if truncated {
 		e.line("next: bound tree <subdir> --depth N, or --max N (hard 2000)")
 	}
-	e.flush(w)
-	_ = os.Stdout
+	delivered := e.flush(w)
+	ledger("tree", int64(dirs+files), delivered, root)
 	return 0
 }

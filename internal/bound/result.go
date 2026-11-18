@@ -15,12 +15,15 @@ import (
 // rawResult records capture integrity independently of the producer's status.
 // A stdin stream cannot tell us the producer's exit status: null means unknown.
 type rawResult struct {
-	Path       string `json:"output"`
-	Bytes      int64  `json:"bytes"`
-	Exit       *int   `json:"exit"`
-	Complete   bool   `json:"complete"`
-	Error      string `json:"error,omitempty"`
-	DurationMS int64  `json:"duration_ms"`
+	Path         string `json:"output"`
+	Bytes        int64  `json:"bytes"`
+	Exit         *int   `json:"exit"`
+	Complete     bool   `json:"complete"`
+	Error        string `json:"error,omitempty"`
+	DurationMS   int64  `json:"duration_ms"`
+	SpillTrunc   bool   `json:"spill_truncated,omitempty"`
+	DroppedBytes int64  `json:"dropped_bytes,omitempty"`
+	sourceInfo
 }
 
 // Wrapping the file keeps os/exec responsible for draining one merged pipe.
@@ -92,6 +95,7 @@ func Capture(args []string, r io.Reader, w io.Writer) int {
 	started := time.Now()
 	n, copyErr := io.Copy(f, r)
 	c := rawResult{Path: f.Name(), Bytes: n, Exit: status, Complete: copyErr == nil}
+	c.sourceInfo = sourceInfo{SourceComplete: copyErr == nil, OriginalBytes: n, PrimaryBytes: n, RetainedBytes: n, Scope: "primary_spill"}
 	return finishResult(f, c, copyErr, started, 0, w)
 }
 
@@ -119,11 +123,19 @@ func execRaw(argv []string, stdin io.Reader, w io.Writer) int {
 		printed, _ = io.WriteString(w, receipt)
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	sink := &resultSink{f: f}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, sink, sink
+	prepareProcessGroup(cmd)
+	guard := newSpillGuard(f, spillLimit())
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, guard, guard
+	stopSignals := make(chan struct{})
+	forwardSignals(cmd, stopSignals)
 	runErr := cmd.Run()
+	close(stopSignals)
+	tailErr := guard.closeTail()
 	status := 0
 	c := rawResult{Path: f.Name(), Exit: &status, Complete: true}
+	c.sourceInfo = guard.sourceInfo(tailErr)
+	c.SpillTrunc = guard.truncated
+	c.DroppedBytes = guard.dropped
 	var captureErr error
 	if runErr != nil {
 		var exitErr *exec.ExitError
@@ -141,8 +153,11 @@ func execRaw(argv []string, stdin io.Reader, w io.Writer) int {
 	if statErr == nil {
 		c.Bytes = st.Size()
 	}
-	if sink.err != nil {
-		captureErr = sink.err
+	if guard.truncated && c.Error == "" {
+		c.Error = fmt.Sprintf("spill_truncated=true dropped_bytes=%d", guard.dropped)
+	}
+	if captureErr == nil {
+		captureErr = tailErr
 	}
 	if captureErr == nil {
 		captureErr = statErr
@@ -171,7 +186,8 @@ func finishResult(f *os.File, c rawResult, captureErr error, started time.Time, 
 		c.Error = "metadata: " + err.Error()
 	}
 	e := newEnvelope(DefaultLimits().RunChars - printed)
-	e.setSource(c.Path)
+	setEnvelopeSource(e, c.Path, c.sourceInfo, false)
+	setTailFollowup(e, c.sourceInfo, []string{"bound", "read", c.TailPath, "--bytes", "1:1024"})
 	e.setNext(ShellQuote([]string{"bound", "read", c.Path, "--bytes", "1:1024"}))
 	status := "unknown"
 	if c.Exit != nil {

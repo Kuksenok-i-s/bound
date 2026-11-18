@@ -31,10 +31,11 @@ usage: bound <command> [flags] [args]
   doctor                                               verify install: binary, hooks, skills, tools
   version
 
-env: BOUND_DIR (spill dir, default $TMPDIR/bound), BOUND_RUN_LINES, BOUND_RUN_CHARS,
+env: BOUND_DIR (spill dir, default ~/.local/state/bound), BOUND_RUN_LINES, BOUND_RUN_CHARS,
      BOUND_TOOL_OUTPUT_TOKENS, BOUND_GREP_MAX,
      BOUND_READ_SOFT, BOUND_READ_HARD, BOUND_DIFF_SOFT, BOUND_LOG_TAIL, BOUND_TREE_MAX,
-     BOUND_QUERY_MAX, BOUND_EVENT_MAX, BOUND_PROFILE_BINS, BOUND_PROFILE_FIT
+     BOUND_QUERY_MAX, BOUND_EVENT_MAX, BOUND_PROFILE_BINS, BOUND_PROFILE_FIT,
+     BOUND_LOG_SOURCE_LINES, BOUND_SPILL_MAX, BOUND_DIR_MAX, BOUND_KEEP_DAYS, BOUND_READ_BYTES
 `
 
 func main() {

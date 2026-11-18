@@ -3,6 +3,7 @@ package bound
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -10,6 +11,16 @@ import (
 // isWindows switches argv parsing, quoting and the -c shell. Kept as a
 // variable so tests can exercise both code paths on any host.
 var isWindows = runtime.GOOS == "windows"
+
+// goos is the host OS; exposed for SpillDir platform branching in tests.
+var goos = runtime.GOOS
+
+func spillUserSuffix() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return sanitize(filepath.Base(home))
+	}
+	return "user"
+}
 
 // shellArgv wraps a command line for the platform shell.
 func shellArgv(line string) []string {
