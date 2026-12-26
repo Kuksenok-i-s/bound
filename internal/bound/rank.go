@@ -44,7 +44,7 @@ func (h *rankHeap) Pop() any     { old := *h; n := len(old); x := old[n-1]; *h =
 // Two streaming passes retain O(query terms + k) ranking state. BM25 operates
 // over individual lines; bounded source ranges restore neighbouring stacktrace
 // context. The displayed top-k is explicitly not all matches or a DoD proof.
-func rankFile(path, query string, k, contextLines int, e *envelope) error {
+func rankFile(path, query string, k, contextLines int, source sourceInfo, e *envelope) error {
 	q, _ := features(query)
 	terms := map[string]bool{}
 	for _, term := range q {
@@ -127,7 +127,7 @@ func rankFile(path, query string, k, contextLines int, e *envelope) error {
 		matches++
 		preview := stripANSI(original)
 		if len(preview) > 400 {
-			preview = preview[:400] + " …"
+			preview = bytePrefix(preview, 400) + " …"
 		}
 		candidate := rankedLine{line, score, preview}
 		if chosen.Len() < k {
@@ -147,9 +147,14 @@ func rankFile(path, query string, k, contextLines int, e *envelope) error {
 		e.line("incomplete=true source changed between ranking passes; retry after the log stabilises")
 		return fmt.Errorf("source changed")
 	}
-	e.linef("BM25 words+bigrams documents=%d matches=%d returned=%d truncated=%v scan_complete=true (ranking, not completeness proof)", documents, matches, chosen.Len(), matches > chosen.Len())
+	scope := source.Scope
+	if scope == "" {
+		scope = "file"
+	}
+	e.linef("ranking_scope=%s ranking_incomplete=%t", scope, !source.SourceComplete)
+	e.linef("BM25 words+bigrams documents=%d matches=%d returned=%d ranking_truncated=%v scan_complete=true (ranking, not completeness proof)", documents, matches, chosen.Len(), matches > chosen.Len())
 	if matches == 0 {
-		e.line("no matches for query terms in complete scan")
+		e.linef("no matches for query terms in complete scan of %s", scope)
 		return nil
 	}
 	sorted := make([]rankedLine, chosen.Len())

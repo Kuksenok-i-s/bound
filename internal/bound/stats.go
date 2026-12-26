@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -15,11 +17,25 @@ import (
 // lists spill files. Source bytes are summed per operation, including rereads.
 // Printed bytes include envelopes, but not host framing or provider billing.
 func Stats(args []string, w io.Writer) int {
-	flags, _, _ := parseFlags(args, "clean")
+	flags, _, _ := parseFlags(args, "clean", "all")
 	dir := SpillDir()
 	if flags["clean"] == "true" {
-		n := cleanSpill(dir, 7*24*time.Hour)
-		fmt.Fprintf(w, "[bound stats] removed %d artifacts older than 7d from %s\n", n, dir)
+		age := 7 * 24 * time.Hour
+		if flags["all"] == "true" {
+			age = 0
+		} else if v, ok := flags["older"]; ok {
+			if d, err := time.ParseDuration(v); err == nil && d > 0 {
+				age = d
+			} else if days, err := strconv.Atoi(strings.TrimSuffix(v, "d")); err == nil && days > 0 {
+				age = time.Duration(days) * 24 * time.Hour
+			}
+		}
+		n := cleanSpill(dir, age)
+		label := "older than " + age.String()
+		if age == 0 {
+			label = "all"
+		}
+		fmt.Fprintf(w, "[bound stats] removed %d artifacts (%s) from %s\n", n, label, dir)
 	}
 	f, err := os.Open(filepath.Join(dir, "ledger.jsonl"))
 	if err != nil {
@@ -116,10 +132,14 @@ func cleanSpill(dir string, age time.Duration) int {
 	n := 0
 	cut := time.Now().Add(-age)
 	for _, e := range entries {
-		if e.IsDir() || e.Name() == "ledger.jsonl" {
+		if e.IsDir() || e.Name() == "ledger.jsonl" || e.Name() == ".maintained" {
 			continue
 		}
-		if info, err := e.Info(); err == nil && info.ModTime().Before(cut) {
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if age == 0 || info.ModTime().Before(cut) {
 			if os.Remove(filepath.Join(dir, e.Name())) == nil {
 				n++
 			}

@@ -13,35 +13,45 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+// MaxOutputBytes is the hard byte budget for data views, not hook protocol JSON.
+const MaxOutputBytes = 12000
 
 // Limits are the soft/hard budgets applied to every envelope. Soft limits are
 // defaults the agent gets without asking; hard limits cannot be exceeded from
 // the command line so a single tool result stays small even on a bad call.
 type Limits struct {
-	RunLines     int // lines shown for a long command (head+tail)
-	RunChars     int // hard cap on envelope size in bytes
-	GrepDefault  int
-	GrepHard     int
-	ReadSoft     int // files up to this many lines are shown in full
-	ReadHard     int // above this a range is required
-	DiffSoft     int
-	DiffHard     int
-	LogTail      int
-	LogHard      int
-	TreeDepth    int
-	TreeMax      int
-	QueryDefault int
-	QueryHard    int
-	EventMax     int
-	ProfileBins  int // histogram bins printed by `bound log --profile`
-	ProfileFit   int // most recent logical events used for the Hawkes fit
+	RunLines          int // lines shown for a long command (head+tail)
+	RunChars          int // hard cap on envelope size in bytes
+	ToolOutputDefault int // host tool fallback token budget
+	ToolOutputHard    int // maximum host tool fallback token budget
+	GrepDefault       int
+	GrepHard          int
+	ReadSoft          int // files up to this many lines are shown in full
+	ReadHard          int // above this a range is required
+	DiffSoft          int
+	DiffHard          int
+	LogTail           int
+	LogHard           int
+	TreeDepth         int
+	TreeMax           int
+	QueryDefault      int
+	QueryHard         int
+	EventMax          int
+	ProfileBins       int // histogram bins printed by `bound log --profile`
+	ProfileFit        int // most recent logical events used for the Hawkes fit
+	LogSourceLines    int // default -n/--tail the hook adds to unbounded log readers
+	ReadBytes         int // deny host Read above this many bytes without a range
+	ReadBytesHard     int // deny host Read above this size without scanning lines
 }
 
 // DefaultLimits returns the built-in budgets, overridable via BOUND_* env vars.
 func DefaultLimits() Limits {
 	l := Limits{
-		RunLines: 60, RunChars: 12000,
+		RunLines: 60, RunChars: MaxOutputBytes,
+		ToolOutputDefault: 2000, ToolOutputHard: 2000,
 		GrepDefault: 100, GrepHard: 500,
 		ReadSoft: 500, ReadHard: 2000,
 		DiffSoft: 800, DiffHard: 5000,
@@ -50,16 +60,28 @@ func DefaultLimits() Limits {
 		QueryDefault: 10, QueryHard: 50,
 		EventMax:    40,
 		ProfileBins: 24, ProfileFit: 50000,
+		LogSourceLines: 5000,
+		ReadBytes:      512 << 10,
+		ReadBytesHard:  64 << 20,
 	}
 	envInt("BOUND_RUN_LINES", &l.RunLines)
 	envInt("BOUND_RUN_CHARS", &l.RunChars)
-	l.RunChars = min(12000, max(1024, l.RunChars))
+	l.RunChars = min(MaxOutputBytes, max(1024, l.RunChars))
+	envInt("BOUND_TOOL_OUTPUT_TOKENS", &l.ToolOutputDefault)
+	l.ToolOutputDefault = min(l.ToolOutputHard, l.ToolOutputDefault)
 	envInt("BOUND_GREP_MAX", &l.GrepDefault)
+	l.GrepDefault = min(l.GrepHard, l.GrepDefault)
 	envInt("BOUND_READ_SOFT", &l.ReadSoft)
+	l.ReadSoft = min(l.ReadHard, l.ReadSoft)
 	envInt("BOUND_READ_HARD", &l.ReadHard)
 	envInt("BOUND_DIFF_SOFT", &l.DiffSoft)
+	l.DiffSoft = min(l.DiffHard, l.DiffSoft)
 	envInt("BOUND_LOG_TAIL", &l.LogTail)
+	l.LogTail = min(l.LogHard, l.LogTail)
 	envInt("BOUND_TREE_MAX", &l.TreeMax)
+	if l.TreeMax > 2000 {
+		l.TreeMax = 2000
+	}
 	envInt("BOUND_QUERY_MAX", &l.QueryDefault)
 	if l.QueryDefault > l.QueryHard {
 		l.QueryDefault = l.QueryHard
@@ -72,6 +94,8 @@ func DefaultLimits() Limits {
 	l.ProfileBins = min(60, l.ProfileBins)
 	envInt("BOUND_PROFILE_FIT", &l.ProfileFit)
 	l.ProfileFit = min(200000, l.ProfileFit)
+	envInt("BOUND_LOG_SOURCE_LINES", &l.LogSourceLines)
+	envInt("BOUND_READ_BYTES", &l.ReadBytes)
 	return l
 }
 
@@ -84,19 +108,61 @@ func envInt(key string, dst *int) {
 }
 
 // SpillDir is where full artifacts are written. It always exists on return.
+// Resolution: BOUND_DIR, then $XDG_STATE_HOME/bound or ~/.local/state/bound
+// (UserCacheDir on macOS/Windows), then $TMPDIR/bound-<uid>.
 func SpillDir() string {
-	dir := os.Getenv("BOUND_DIR")
-	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "bound")
+	if dir := os.Getenv("BOUND_DIR"); dir != "" {
+		if d, err := ensureSpillDir(dir); err == nil {
+			return d
+		}
 	}
-	_ = os.MkdirAll(dir, 0o755)
-	return dir
+	if state := userStateDir(); state != "" {
+		if d, err := ensureSpillDir(filepath.Join(state, "bound")); err == nil {
+			return d
+		}
+	}
+	fallback := filepath.Join(os.TempDir(), "bound-"+spillUserSuffix())
+	d, err := ensureSpillDir(fallback)
+	if err != nil {
+		_ = os.MkdirAll(fallback, 0o700)
+		return fallback
+	}
+	return d
 }
 
-// NewSpill creates a new artifact file with a timestamped, unique name.
+func userStateDir() string {
+	if v := os.Getenv("XDG_STATE_HOME"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	if isWindows {
+		if cache, err := os.UserCacheDir(); err == nil {
+			return cache
+		}
+		return filepath.Join(home, "AppData", "Local")
+	}
+	if runtimeGOOS() == "darwin" {
+		if cache, err := os.UserCacheDir(); err == nil {
+			return cache
+		}
+	}
+	return filepath.Join(home, ".local", "state")
+}
+
+func runtimeGOOS() string { return goos }
+
+// NewSpill creates a new artifact file with a timestamped, unique name (0600).
 func NewSpill(prefix string) (*os.File, error) {
 	name := fmt.Sprintf("%s-%s-", time.Now().Format("20060102-150405"), sanitize(prefix))
-	return os.CreateTemp(SpillDir(), name+"*.log")
+	f, err := os.CreateTemp(SpillDir(), name+"*.log")
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Chmod(0o600)
+	return f, nil
 }
 
 func sanitize(s string) string {
@@ -135,7 +201,7 @@ func ledger(kind string, raw, delivered int64, note string) {
 }
 
 func ledgerSource(kind string, raw, delivered int64, note, source string) {
-	f, err := os.OpenFile(filepath.Join(SpillDir(), "ledger.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filepath.Join(SpillDir(), "ledger.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
@@ -280,15 +346,28 @@ func ShellQuote(argv []string) string {
 // the char cap are trimmed, never dropped silently.
 type envelope struct {
 	b         strings.Builder
+	limit     int
 	cap       int
 	truncated bool
+	source    string
 	next      string
 }
 
 const truncationNotice = "[bound] truncated=true; omitted text remains in the source artifact\n"
 
 func newEnvelope(capChars int) *envelope {
-	return &envelope{cap: max(0, capChars-len(truncationNotice)-1)}
+	limit := min(MaxOutputBytes, max(0, capChars))
+	return &envelope{limit: limit, cap: max(0, limit-len(truncationNotice)-1)}
+}
+
+// bytePrefix never splits a UTF-8 rune when its input is valid UTF-8. Invalid
+// source bytes remain unchanged; the complete artifact is always authoritative.
+func bytePrefix(s string, n int) string {
+	n = min(len(s), max(0, n))
+	for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func (e *envelope) linef(format string, a ...any) {
@@ -302,13 +381,13 @@ func (e *envelope) line(s string) {
 	}
 	if len(s) > 400 {
 		e.truncated = true
-		s = s[:400] + " …"
+		s = bytePrefix(s, 400) + " …"
 	}
 	if e.b.Len()+len(s)+1 > e.cap {
 		e.truncated = true
 		room := e.cap - e.b.Len() - 1
 		if room > 0 {
-			s = s[:room]
+			s = bytePrefix(s, room)
 		} else {
 			return
 		}
@@ -333,24 +412,23 @@ func (e *envelope) raw(s string) {
 	room := e.cap - e.b.Len()
 	if len(s) > room {
 		e.truncated = true
-		s = s[:max(0, room)]
+		s = bytePrefix(s, room)
 	}
 	e.b.WriteString(s)
 }
 
-// Reserve an executable follow-up before flush, including when excerpts fill
-// the budget. Metadata and source references precede any optional body text.
-func (e *envelope) setNext(command string) {
-	candidate := "next: " + command + "\n"
-	if len(candidate) > e.cap {
+// Keep complete source references and executable follow-ups outside optional
+// body text so late metadata can reclaim space without losing earlier metadata.
+func (e *envelope) reserveMetadata(source, next string) bool {
+	cap := max(0, e.limit-len(truncationNotice)-1)
+	if len(source)+len(next) > cap {
 		e.truncated = true
-		e.line("follow-up exceeds output budget; use the source reference above")
-		return
+		return false
 	}
-	e.next = candidate
-	e.cap = max(0, e.cap-len(e.next))
+	e.source, e.next = source, next
+	e.cap = cap - len(source) - len(next)
 	if e.b.Len() > e.cap {
-		s := e.b.String()[:max(0, e.cap-1)]
+		s := bytePrefix(e.b.String(), e.cap-1)
 		e.b.Reset()
 		e.b.WriteString(s)
 		if e.cap > 0 {
@@ -358,15 +436,56 @@ func (e *envelope) setNext(command string) {
 		}
 		e.truncated = true
 	}
+	return true
+}
+
+func (e *envelope) setSource(path string) {
+	if !e.reserveMetadata("full: "+path+"\n", e.next) {
+		e.line("source reference exceeds output budget")
+	}
+}
+
+func (e *envelope) setSourceLimited(path string) {
+	if !e.reserveMetadata("source_limited: "+path+"\n", e.next) {
+		e.line("source reference exceeds output budget")
+	}
+}
+
+func (e *envelope) setNext(command string) {
+	if strings.HasPrefix(e.next, "next_tail: ") {
+		return
+	}
+	if !e.reserveMetadata(e.source, "next: "+command+"\n") {
+		e.line("follow-up exceeds output budget; use the source reference above")
+	}
+}
+
+func (e *envelope) setNextTail(command string) {
+	if !e.reserveMetadata(e.source, "next_tail: "+command+"\n") {
+		e.line("tail follow-up exceeds output budget; use the tail reference above")
+	}
+}
+
+func (e *envelope) clearNext() {
+	e.next = ""
+	e.reserveMetadata(e.source, "")
 }
 
 func (e *envelope) flush(w io.Writer) int64 {
-	s := e.String() + e.next
+	s := e.source + e.String()
+	if e.next != "" && len(s) > 0 && !strings.HasSuffix(s, "\n") {
+		s += "\n"
+	}
+	s += e.next
 	if e.truncated {
 		if len(s) > 0 && !strings.HasSuffix(s, "\n") {
 			s += "\n"
 		}
-		s += truncationNotice
+		notice := truncationNotice
+		if e.limit < len(notice) {
+			notice = "truncated=true\n"
+		}
+		s += bytePrefix(notice, e.limit-len(s))
 	}
 	_, _ = io.WriteString(w, s)
 	return int64(len(s))
@@ -374,7 +493,13 @@ func (e *envelope) flush(w io.Writer) int64 {
 
 // parseFlags is a tiny flag splitter: -k v / --k v / --k=v pairs plus positional
 // args. Boolean flags are declared via bools. "--" ends flag parsing.
+// When stopAtPositional is true (run/exec/log command side), the first non-flag
+// word ends bound's own flag parsing so `bound run go test -v` keeps -v for go.
 func parseFlags(args []string, bools ...string) (flags map[string]string, pos []string, rest []string) {
+	return parseFlagsMode(args, false, bools...)
+}
+
+func parseFlagsMode(args []string, stopAtPositional bool, bools ...string) (flags map[string]string, pos []string, rest []string) {
 	flags = map[string]string{}
 	isBool := map[string]bool{}
 	for _, b := range bools {
@@ -387,6 +512,10 @@ func parseFlags(args []string, bools ...string) (flags map[string]string, pos []
 			return
 		}
 		if !strings.HasPrefix(a, "-") || a == "-" {
+			if stopAtPositional {
+				pos = append(pos, args[i:]...)
+				return
+			}
 			pos = append(pos, a)
 			continue
 		}
@@ -399,10 +528,25 @@ func parseFlags(args []string, bools ...string) (flags map[string]string, pos []
 			flags[key] = "true"
 			continue
 		}
+		next := args[i+1]
+		if stopAtPositional && (!strings.HasPrefix(next, "-") || next == "-") && !isBool[key] {
+			// value flag: still consume next as value
+		}
 		flags[key] = args[i+1]
 		i++
 	}
 	return
+}
+
+// parseKnownFlags rejects unknown flags with exit semantics left to the caller.
+func parseKnownFlags(args []string, known map[string]bool, bools ...string) (flags map[string]string, pos []string, rest []string, unknown string) {
+	flags, pos, rest = parseFlagsMode(args, false, bools...)
+	for k := range flags {
+		if !known[k] {
+			return flags, pos, rest, k
+		}
+	}
+	return flags, pos, rest, ""
 }
 
 func flagInt(flags map[string]string, key string, def, hard int) int {

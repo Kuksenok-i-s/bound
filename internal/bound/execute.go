@@ -9,21 +9,29 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
 
 type capture struct {
-	Path       string `json:"output"`
-	Exit       int    `json:"exit"`
-	TimedOut   bool   `json:"timed_out"`
-	Error      string `json:"error,omitempty"`
-	DurationMS int64  `json:"duration_ms"`
-	Lines      int    `json:"lines"`           // complete lines written to the spill
-	Timed      int    `json:"timed_lines"`     // lines that already began with a recognised timestamp
-	Stamped    int    `json:"stamped_lines"`   // lines prefixed with a receive timestamp (--stamp)
-	Stamp      bool   `json:"stamp,omitempty"` // --stamp was requested
+	Path         string `json:"output"`
+	State        string `json:"state,omitempty"` // running | done
+	Exit         int    `json:"exit"`
+	Signal       int    `json:"signal,omitempty"`
+	TimedOut     bool   `json:"timed_out"`
+	Complete     bool   `json:"complete"`
+	Error        string `json:"error,omitempty"`
+	DurationMS   int64  `json:"duration_ms"`
+	Bytes        int64  `json:"bytes,omitempty"`
+	Lines        int    `json:"lines"`         // complete lines observed in the merged output
+	Timed        int    `json:"timed_lines"`   // lines that already began with a recognised timestamp
+	Stamped      int    `json:"stamped_lines"` // lines prefixed with a receive timestamp (--stamp)
+	Stamp        bool   `json:"stamp,omitempty"`
+	SpillTrunc   bool   `json:"spill_truncated,omitempty"`
+	DroppedBytes int64  `json:"dropped_bytes,omitempty"` // bytes diverted from the primary spill to the tail ring
+	sourceInfo
 }
 
 // timestampsNote renders the timestamp coverage for an envelope header and,
@@ -124,22 +132,40 @@ func captureCommand(argv []string, timeout time.Duration, env []string) (capture
 // stdout and stderr keep their own partial-line buffers and share the spill,
 // so lines from the two streams never interleave mid-line.
 func captureCommandStamped(argv []string, timeout time.Duration, env []string, stamp bool) (capture, error) {
+	return captureCommandStampedTo(argv, timeout, env, stamp, nil)
+}
+
+// captureCommandStampedTo is captureCommandStamped with an optional early receipt writer.
+func captureCommandStampedTo(argv []string, timeout time.Duration, env []string, stamp bool, receipt io.Writer) (capture, error) {
 	spill, err := NewSpill(argv[0])
 	if err != nil {
 		return capture{}, err
 	}
-	c := capture{Path: spill.Name(), Stamp: stamp}
+	c := capture{Path: spill.Name(), Stamp: stamp, State: "running", Complete: false}
+	_ = writeCaptureMeta(c)
+	if receipt != nil {
+		msg := fmt.Sprintf("[bound run] state=running full: %s\n", c.Path)
+		if len(msg) <= DefaultLimits().RunChars/4 {
+			_, _ = io.WriteString(receipt, msg)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdin = os.Stdin
+	prepareProcessGroup(cmd)
+	enableProcessGroupCancel(cmd)
+	limit := spillLimit()
+	guard := newSpillGuard(spill, limit)
 	var mu sync.Mutex
-	out, errw := newLineWriter(&mu, spill, &c, stamp), newLineWriter(&mu, spill, &c, stamp)
+	out, errw := newLineWriter(&mu, guard, &c, stamp), newLineWriter(&mu, guard, &c, stamp)
 	cmd.Stdout, cmd.Stderr = out, errw
 	cmd.Env = append(os.Environ(), env...)
-	cmd.WaitDelay = 2 * time.Second
+	stopSignals := make(chan struct{})
+	forwardSignals(cmd, stopSignals)
 	started := time.Now()
 	runErr := cmd.Run()
+	close(stopSignals)
 	for _, lw := range []*lineWriter{out, errw} {
 		if ferr := lw.flush(); ferr != nil && err == nil {
 			err = ferr
@@ -147,6 +173,12 @@ func captureCommandStamped(argv []string, timeout time.Duration, env []string, s
 	}
 	c.DurationMS = time.Since(started).Milliseconds()
 	c.TimedOut = runErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+	c.SpillTrunc = guard.truncated
+	c.DroppedBytes = guard.dropped
+	c.Bytes = guard.written
+	if c.TimedOut {
+		killProcessGroup(cmd)
+	}
 	if runErr != nil {
 		c.Error = runErr.Error()
 		var ee *exec.ExitError
@@ -159,18 +191,41 @@ func captureCommandStamped(argv []string, timeout time.Duration, env []string, s
 			c.Exit = 127
 		}
 	}
+	c.State = "done"
+	c.Complete = err == nil
 	closeErr := spill.Close()
+	tailErr := guard.closeTail()
+	c.sourceInfo = guard.sourceInfo(tailErr)
+	if err == nil {
+		err = tailErr
+	}
 	if err != nil {
+		c.Complete = false
+		_ = writeCaptureMeta(c)
 		return c, err
 	}
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return c, err
-	}
-	if err := os.WriteFile(c.Path+".meta.json", append(data, '\n'), 0600); err != nil {
+	if err := writeCaptureMeta(c); err != nil {
 		return c, err
 	}
 	return c, closeErr
+}
+
+func writeCaptureMeta(c capture) error {
+	f, err := os.CreateTemp(filepath.Dir(c.Path), ".bound-status-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(c); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), c.Path+".meta.json")
 }
 
 func commandTimeout(flags map[string]string, fallback time.Duration) (time.Duration, error) {

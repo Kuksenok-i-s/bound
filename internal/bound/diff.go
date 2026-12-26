@@ -31,7 +31,7 @@ func Diff(args []string, w io.Writer) int {
 			gitArgs = append(gitArgs, a)
 		}
 	}
-	e := newEnvelope(l.RunChars * 2)
+	e := newEnvelope(l.RunChars)
 	if len(paths) == 0 {
 		argv := append([]string{"diff", "--stat=140", "--stat-count=400"}, gitArgs...)
 		out, err := git(argv...)
@@ -45,6 +45,10 @@ func Diff(args []string, w io.Writer) int {
 			return 0
 		}
 		e.linef("[bound diff] git diff --stat %s", strings.Join(gitArgs, " "))
+		if !retainDiff(out, e) {
+			e.flush(w)
+			return 2
+		}
 		e.line(lines[len(lines)-1]) // summary line
 		type fs struct {
 			name string
@@ -66,7 +70,6 @@ func Diff(args []string, w io.Writer) int {
 			}
 			e.linef("%6d  %s", f.n, f.name)
 		}
-		e.line("next: bound diff [args] -- <file>   (per-file hunks)")
 		delivered := e.flush(w)
 		ledger("diff", int64(len(out)), delivered, "stat")
 		return 0
@@ -86,17 +89,15 @@ func Diff(args []string, w io.Writer) int {
 		total = 0
 	}
 	e.linef("[bound diff] %s lines=%d bytes=%s (%s)", strings.Join(paths, " "), total, Human(int64(len(out))), Tokens(int64(len(out))))
+	if !retainDiff(out, e) {
+		e.flush(w)
+		return 2
+	}
 	if total <= l.DiffSoft {
 		e.lines(lines)
 		delivered := e.flush(w)
 		ledger("diff", int64(len(out)), delivered, strings.Join(paths, " "))
 		return 0
-	}
-	spill, err := NewSpill("diff")
-	if err == nil {
-		_, _ = spill.WriteString(out)
-		_ = spill.Close()
-		e.linef("full: %s", spill.Name())
 	}
 	e.section("hunks")
 	for _, ln := range lines {
@@ -106,12 +107,27 @@ func Diff(args []string, w io.Writer) int {
 	}
 	e.section(fmt.Sprintf("first %d lines", l.DiffSoft/2))
 	e.lines(lines[:l.DiffSoft/2])
-	if spill != nil {
-		e.linef("next: bound read %s A:B   | bound diff -- <single file>", spill.Name())
-	}
 	delivered := e.flush(w)
 	ledger("diff", int64(len(out)), delivered, strings.Join(paths, " "))
 	return 0
+}
+
+// Retain even a few-line diff: one generated line can exceed the byte budget.
+func retainDiff(out string, e *envelope) bool {
+	spill, err := NewSpill("diff")
+	if err != nil {
+		e.linef("incomplete=true spill_error=%v", err)
+		return false
+	}
+	e.setSource(spill.Name())
+	e.setNext(ShellQuote([]string{"bound", "read", spill.Name(), "--bytes", fmt.Sprintf("1:%d", max(1, min(len(out), 1024)))}))
+	_, writeErr := spill.WriteString(out)
+	closeErr := spill.Close()
+	if writeErr != nil || closeErr != nil {
+		e.linef("incomplete=true spill_write_error=%v spill_close_error=%v", writeErr, closeErr)
+		return false
+	}
+	return true
 }
 
 func git(args ...string) (string, error) {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,9 +68,33 @@ func Hook(args []string, r io.Reader, w io.Writer) int {
 
 // decide classifies the tool and returns (action, updated tool_input, reason).
 func decide(in hookInput, l Limits) (string, map[string]interface{}, string) {
-	name := strings.ToLower(in.ToolName)
+	name := hookToolName(in.ToolName)
 	switch {
-	case name == "shell" || name == "bash" || name == "exec_command" || name == "run_terminal_cmd":
+	case name == "exec_command":
+		updated := hookOutputLimit(in.ToolInput, l)
+		commandKey := "cmd"
+		cmd, ok := in.ToolInput[commandKey].(string)
+		if !ok {
+			commandKey = "command"
+			cmd, _ = in.ToolInput[commandKey].(string)
+		}
+		cwd := firstString(in.ToolInput, "workdir", "working_directory")
+		if cwd == "" {
+			cwd = in.Cwd
+		}
+		d := RewriteShell(cmd, cwd, l)
+		if d.Action == "rewrite" {
+			if updated == nil {
+				updated = clone(in.ToolInput)
+			}
+			updated[commandKey] = d.Command
+		}
+		return "allow", updated, d.Reason
+
+	case name == "write_stdin":
+		return "allow", hookOutputLimit(in.ToolInput, l), "tool output budget bounded"
+
+	case name == "shell" || name == "bash" || name == "run_terminal_cmd":
 		cmd, _ := in.ToolInput["command"].(string)
 		cwd := in.Cwd
 		if wd, ok := in.ToolInput["working_directory"].(string); ok && wd != "" {
@@ -97,18 +122,37 @@ func decide(in hookInput, l Limits) (string, map[string]interface{}, string) {
 		if !filepath.IsAbs(path) && in.Cwd != "" {
 			path = filepath.Join(in.Cwd, path)
 		}
+		st, err := os.Stat(path)
+		if err != nil {
+			return "allow", nil, ""
+		}
+		if lookBinaryFile(path, st.Size()) {
+			return "allow", nil, ""
+		}
+		if st.Size() > int64(l.ReadBytesHard) {
+			msg := fmt.Sprintf("bound: %s is %s. Full reads above %s are blocked. Read a range with offset/limit, or run `bound read %s --bytes A:B`.",
+				path, Human(st.Size()), Human(int64(l.ReadBytesHard)), path)
+			return "deny", nil, msg
+		}
 		total, size, err := countLines(path)
-		if err != nil || total <= l.ReadHard {
+		if err != nil {
+			return "allow", nil, ""
+		}
+		if total <= l.ReadHard && size <= int64(l.ReadBytes) {
 			return "allow", nil, ""
 		}
 		ol := outline(path, 80)
-		msg := fmt.Sprintf("bound: %s has %d lines (%s, %s). Full reads above %d lines are blocked. Read a range with offset/limit, or run `bound read %s A:B` / `bound read %s --grep RE`.\nOutline:\n%s",
-			path, total, Human(size), Tokens(size), l.ReadHard, path, path, strings.Join(ol, "\n"))
+		msg := fmt.Sprintf("bound: %s has %d lines (%s, %s). Full reads above %d lines or %s are blocked. Read a range with offset/limit, or run `bound read %s A:B` / `bound read %s --grep RE`.\nOutline:\n%s",
+			path, total, Human(size), Tokens(size), l.ReadHard, Human(int64(l.ReadBytes)), path, path, strings.Join(ol, "\n"))
 		return "deny", nil, msg
 
 	case name == "grep" || name == "grep_search" || name == "search":
 		updated := clone(in.ToolInput)
 		if _, ok := updated["pattern"]; !ok {
+			return "allow", nil, ""
+		}
+		mode, _ := updated["output_mode"].(string)
+		if mode != "" && mode != "content" {
 			return "allow", nil, ""
 		}
 		n := 0
@@ -129,6 +173,76 @@ func decide(in hookInput, l Limits) (string, map[string]interface{}, string) {
 		return "allow", updated, "head_limit bounded"
 	}
 	return "allow", nil, ""
+}
+
+var binaryReadExt = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".pdf": true, ".ipynb": true, ".wasm": true, ".so": true, ".dylib": true,
+	".dll": true, ".exe": true, ".bin": true, ".o": true, ".a": true,
+}
+
+func lookBinaryFile(path string, size int64) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	if binaryReadExt[ext] {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	n := 8 << 10
+	if size < int64(n) {
+		n = int(size)
+	}
+	buf := make([]byte, n)
+	got, _ := f.Read(buf)
+	for _, b := range buf[:got] {
+		if b == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Only known leaf-tool aliases are normalized. In particular, functions.exec is
+// opaque JavaScript: rewriting its source cannot safely bound its nested calls.
+func hookToolName(name string) string {
+	name = strings.ToLower(name)
+	switch name {
+	case "functions.exec_command", "tools.exec_command":
+		return "exec_command"
+	case "functions.write_stdin", "tools.write_stdin":
+		return "write_stdin"
+	default:
+		return name
+	}
+}
+
+// This is a transport token-budget fallback, not full-output retention or an
+// exact byte cap. Apply it even when shell rewriting cannot handle the command.
+func hookOutputLimit(input map[string]interface{}, l Limits) map[string]interface{} {
+	budget := l.ToolOutputDefault
+	valid := false
+	switch n := input["max_output_tokens"].(type) {
+	case int:
+		if n > 0 {
+			budget, valid = min(n, l.ToolOutputHard), n <= l.ToolOutputHard
+		}
+	case float64:
+		if n > 0 && !math.IsInf(n, 0) && n == math.Trunc(n) {
+			if n <= float64(l.ToolOutputHard) {
+				return nil
+			}
+			budget = l.ToolOutputHard
+		}
+	}
+	if valid {
+		return nil
+	}
+	updated := clone(input)
+	updated["max_output_tokens"] = budget
+	return updated
 }
 
 func clone(m map[string]interface{}) map[string]interface{} {

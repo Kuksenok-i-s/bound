@@ -4,9 +4,15 @@ Go 1.22+, standard library only. Single binary, no runtime dependencies. Keep it
 
 - Build: `go build ./...`  Test: `go test ./...`  Lint: `gofmt -l . && go vet ./...`
 - Every subcommand must print a bounded envelope and never hide data silently: print
-  totals, `truncated=true`, the spill path, and the exact next command.
+  totals, `truncated=true` or `view=partial`, the spill path, and the exact next command.
 - Shell rewriting (`internal/bound/rewrite.go`) touches only simple argv commands. Never
   rewrite pipes, redirects, substitutions, globs or compound commands.
+- The hook never changes what a command does or selects. It may only (a) wrap with the
+  argv preserved verbatim, or (b) substitute a read-only viewer for an exactly equivalent
+  shape. Any limit the hook adds to a source is printed (`hook:` / `source_limited:`).
+- `truncated=true` means the budget cut something the caller asked for. A requested range,
+  tail or filter is `view=partial`.
+- Statistical verdicts need a significance gate and hedged wording.
 - Hooks (`internal/bound/hook.go`) must not fail a tool call: on internal error print nothing.
 - Parsers keep failing lines verbatim. Do not add lossy compression.
 - New budgets go in `Limits` with a soft default, a hard cap, and a `BOUND_*` override.

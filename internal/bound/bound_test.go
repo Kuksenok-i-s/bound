@@ -79,30 +79,34 @@ func TestRewriteShell(t *testing.T) {
 		action  string
 		contain string
 	}{
-		{"go test -v ./...", "rewrite", "run -- go test ./..."},
+		{"go test -v ./...", "rewrite", "run -- go test -v ./..."},
 		{"go test -v ./pkg", "rewrite", "run -- go test -v ./pkg"},
 		{"go test ./... | tail -20", "allow", ""},
-		{"kubectl logs pod-1", "rewrite", "--tail=300 --timestamps"},
-		{"kubectl logs pod-1 --tail=50", "rewrite", "run -- kubectl logs pod-1 --tail=50 --timestamps"},
-		{"kubectl logs pod-1 --tail=50 --timestamps", "rewrite", "run -- kubectl logs pod-1 --tail=50 --timestamps"},
-		{"journalctl -u nginx", "rewrite", "-n 300"},
-		{"docker logs web --since 10m", "rewrite", "run -- docker logs web --since 10m -t"},
-		{"docker logs -t web", "rewrite", "run -- docker logs -t web --tail=300"},
-		{"docker compose logs api", "rewrite", "run -- docker compose logs api --tail=300 -t"},
+		{"kubectl logs pod-1", "rewrite", "--tail=5000 --timestamps"},
+		{"kubectl logs pod-1 --tail=50", "rewrite", "kubectl logs pod-1 --tail=50 --timestamps"},
+		{"kubectl logs pod-1 --tail=50 --timestamps", "rewrite", "kubectl logs pod-1 --tail=50 --timestamps"},
+		{"journalctl -u nginx", "rewrite", "-n 5000"},
+		{"journalctl -k -b --no-pager", "rewrite", "journalctl -k -b --no-pager"},
+		{"docker logs web --since 10m", "rewrite", "docker logs web --since 10m -t"},
+		{"docker logs -t web", "rewrite", "--tail=5000"},
+		{"docker compose logs api", "rewrite", "--tail=5000"},
 		{"git diff", "rewrite", " diff"},
 		{"git diff --cached src/a.go", "rewrite", "diff --cached src/a.go"},
-		{"git log", "rewrite", "-n 20"},
-		{"git log -n 5", "allow", ""},
-		{"git status", "rewrite", "git status --short --branch"},
+		{"git diff --stat", "rewrite", "run -- git diff --stat"},
+		{"git log", "rewrite", "-n 50"},
+		{"git log -n 5", "rewrite", "run -- git log -n 5"},
+		{"git status", "allow", ""},
 		{"git status -s", "allow", ""},
 		{"cat " + big, "rewrite", " read " + big},
 		{"cat /nonexistent/file", "allow", ""},
 		{"find .", "rewrite", " tree ."},
 		{"find src -name '*.go' -maxdepth 2", "rewrite", "run -- find"},
 		{"npm test", "rewrite", "run -- npm test"},
+		{"npm run dev", "rewrite", "exec -- npm run dev"},
 		{"pytest tests/unit -q", "rewrite", "run -- pytest tests/unit -q"},
 		{"ls -la", "allow", ""},
 		{"echo hi", "allow", ""},
+		{"journalctl -f", "allow", ""},
 		{"/usr/local/bin/bound run -- go test ./...", "allow", ""},
 	}
 	for _, c := range cases {
@@ -225,7 +229,7 @@ func TestHookClaudeShellRewrite(t *testing.T) {
 		t.Fatalf("decision: %v", hso)
 	}
 	ui := hso["updatedInput"].(map[string]interface{})
-	if !strings.Contains(ui["command"].(string), "run -- go test ./...") || ui["description"] != "run" {
+	if !strings.Contains(ui["command"].(string), "run -- go test -v ./...") || ui["description"] != "run" {
 		t.Fatalf("updatedInput: %v", ui)
 	}
 }

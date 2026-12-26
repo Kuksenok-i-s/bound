@@ -4,26 +4,45 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 )
+
+type countingWriter struct {
+	w io.Writer
+	n int
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += n
+	return n, err
+}
 
 // Run executes a command with stdout+stderr captured to a spill file and prints
 // a bounded envelope: exit code, size, a tool-specific summary (test failures,
 // build errors), head/tail excerpts and the exact next command to dig deeper.
 func Run(args []string, w io.Writer) int {
 	l := DefaultLimits()
-	flags, pos, rest := parseFlags(args, "c", "quiet", "stamp")
+	known := map[string]bool{"timeout": true, "lines": true, "c": true, "quiet": true, "stamp": true, "note": true}
+	flags, pos, rest := parseFlagsMode(args, true, "c", "quiet", "stamp")
+	for k := range flags {
+		if !known[k] {
+			fmt.Fprintf(w, "bound_error=true bound run: unknown flag %q\n", k)
+			return 2
+		}
+	}
 	argv := rest
 	if len(argv) == 0 {
 		argv = pos
 	}
 	if len(argv) == 0 {
-		fmt.Fprintln(os.Stderr, "bound run: no command; usage: bound run [--timeout 10m] [--lines N] [-c] -- <cmd...>")
+		fmt.Fprintln(os.Stderr, "bound run: no command; usage: bound run [--timeout 10m] [--lines N] [-c] [--note TEXT] -- <cmd...>")
 		return 2
 	}
-	if flags["c"] == "true" || (len(argv) == 1 && strings.ContainsAny(argv[0], " |&;<>$`")) {
+	if flags["c"] == "true" || (len(argv) == 1 && strings.ContainsAny(argv[0], " |&;<>$`") && !fileExists(argv[0])) {
 		argv = shellArgv(strings.Join(argv, " "))
 	}
 	timeout, err := commandTimeout(flags, 10*time.Minute)
@@ -32,7 +51,9 @@ func Run(args []string, w io.Writer) int {
 		return 2
 	}
 	lines := flagInt(flags, "lines", l.RunLines, 400)
-	captured, err := captureCommandStamped(argv, timeout, []string{"NO_COLOR=1", "FORCE_COLOR=0", "TERM=dumb", "CLICOLOR=0", "GIT_PAGER=", "PAGER="}, flags["stamp"] == "true")
+	note := flags["note"]
+	receiptCounter := &countingWriter{w: w}
+	captured, err := captureCommandStampedTo(argv, timeout, []string{"NO_COLOR=1", "FORCE_COLOR=0", "TERM=dumb", "CLICOLOR=0", "GIT_PAGER=", "PAGER="}, flags["stamp"] == "true", receiptCounter)
 	if err != nil {
 		fmt.Fprintf(w, "bound run: capture failed: %v full: %s\n", err, captured.Path)
 		return 2
@@ -44,10 +65,10 @@ func Run(args []string, w io.Writer) int {
 		fmt.Fprintf(w, "bound run: incomplete=true: %v full: %s\n", scanErr, path)
 		return 2
 	}
-	e := newEnvelope(l.RunChars)
+	e := newEnvelope(l.RunChars - receiptCounter.n)
 	display := ShellQuote(argv)
 	if len(display) > 160 {
-		display = display[:160] + "…"
+		display = bytePrefix(display, 160) + "…"
 	}
 	e.linef("[bound run] %s", display)
 	status := fmt.Sprintf("exit=%d lines=%d bytes=%s (%s) time=%s", exit, total, Human(size), Tokens(size), dur)
@@ -59,7 +80,11 @@ func Run(args []string, w io.Writer) int {
 	}
 	tsStatus, tsHint := captured.timestampsNote()
 	e.line(status + " " + tsStatus)
-	e.raw(fmt.Sprintf("full: %s\n", path))
+	if note != "" {
+		e.line("hook: " + note)
+	}
+	setEnvelopeSource(e, path, captured.sourceInfo, note != "")
+	setTailFollowup(e, captured.sourceInfo, []string{"bound", "read", captured.TailPath, "--bytes", "1:1024"})
 	e.raw(fmt.Sprintf("status: %s.meta.json\n", path))
 	if tsHint != "" && total > lines {
 		e.line(tsHint)
@@ -135,19 +160,20 @@ func nextPattern(kind string) string {
 
 // summarize picks a parser from argv and returns (kind, lines).
 func summarize(argv []string, path string) (string, []string) {
-	joined := strings.ToLower(strings.Join(argv, " "))
 	var kind string
 	switch {
-	case strings.Contains(joined, "go test") || (strings.HasSuffix(argv[0], "go") && contains(argv, "test")):
+	case hasPrefix(argv, []string{"go", "test"}) || (filepath.Base(argv[0]) == "go" && contains(argv, "test")):
 		kind = "go test"
-	case strings.Contains(joined, "pytest"):
+	case hasPrefix(argv, []string{"pytest"}) || hasPrefix(argv, []string{"python", "-m", "pytest"}) || hasPrefix(argv, []string{"python3", "-m", "pytest"}):
 		kind = "pytest"
-	case strings.Contains(joined, "jest") || strings.Contains(joined, "vitest") ||
-		regexp.MustCompile(`\b(npm|pnpm|yarn|bun)\b.*\btest\b`).MatchString(joined):
+	case hasPrefix(argv, []string{"jest"}) || hasPrefix(argv, []string{"vitest"}) ||
+		hasPrefix(argv, []string{"npm", "test"}) || hasPrefix(argv, []string{"pnpm", "test"}) ||
+		hasPrefix(argv, []string{"yarn", "test"}) || hasPrefix(argv, []string{"bun", "test"}) ||
+		hasPrefix(argv, []string{"node", "--test"}):
 		kind = "jest"
-	case strings.Contains(joined, "cargo"):
+	case filepath.Base(argv[0]) == "cargo":
 		kind = "cargo"
-	case strings.HasSuffix(argv[0], "go") && (contains(argv, "build") || contains(argv, "vet")):
+	case filepath.Base(argv[0]) == "go" && (contains(argv, "build") || contains(argv, "vet")):
 		kind = "go build"
 	default:
 		kind = "generic"
@@ -184,6 +210,7 @@ func contains(argv []string, s string) bool {
 
 var (
 	goFailRE    = regexp.MustCompile(`^\s*--- FAIL: (\S+)`)
+	goSkipRE    = regexp.MustCompile(`^\s*--- SKIP: (\S+)`)
 	goPkgRE     = regexp.MustCompile(`^(ok|FAIL|\?)\s+(\S+)`)
 	goLocRE     = regexp.MustCompile(`^\s+(\S+\.go:\d+): (.*)`)
 	goBuildRE   = regexp.MustCompile(`^(\S+\.go:\d+:\d+: .*|# .*|.*: undefined: .*|.*cannot .*|vet: .*)$`)
@@ -200,7 +227,7 @@ var (
 
 func parseGo(r io.Reader) []string {
 	var fails, pkgs, build, panics []string
-	okN, failN, noTest := 0, 0, 0
+	okN, failN, noTest, skipN := 0, 0, 0, 0
 	lastFail := -1
 	pending := "" // location seen after "=== RUN" but before "--- FAIL" (-v mode)
 	loc := func(m []string) string {
@@ -219,6 +246,12 @@ func parseGo(r io.Reader) []string {
 			fails = append(fails, "FAIL "+m[1]+pending)
 			pending = ""
 			lastFail = len(fails) - 1
+			continue
+		}
+		if m := goSkipRE.FindStringSubmatch(line); m != nil {
+			skipN++
+			pending = ""
+			lastFail = -1
 			continue
 		}
 		if m := goLocRE.FindStringSubmatch(line); m != nil {
@@ -250,7 +283,7 @@ func parseGo(r io.Reader) []string {
 			build = append(build, line)
 		}
 	}
-	out := []string{fmt.Sprintf("packages ok=%d fail=%d notest=%d  tests failed=%d", okN, failN, noTest, len(fails))}
+	out := []string{fmt.Sprintf("packages ok=%d fail=%d notest=%d  tests failed=%d skipped=%d", okN, failN, noTest, len(fails), skipN)}
 	out = append(out, capLines(fails, 25)...)
 	out = append(out, panics...)
 	if len(build) > 0 {

@@ -36,18 +36,29 @@ func Read(args []string, w io.Writer) int {
 		fmt.Fprintf(w, "[bound read] %s: %v\n", path, err)
 		return 1
 	}
-	e := newEnvelope(l.RunChars * 3) // reads are the one place a bigger budget is legitimate
+	e := newEnvelope(l.RunChars)
 	hdr := fmt.Sprintf("[bound read] %s lines=%d bytes=%s (%s)", path, total, Human(size), Tokens(size))
 
-	e.raw(fmt.Sprintf("full: %s\n", path))
+	source := loadSourceInfo(path)
+	setEnvelopeSource(e, path, source, false)
+	setTailFollowup(e, source, []string{"bound", "read", source.TailPath, "--bytes", "1:1024"})
+	e.setNext(ShellQuote([]string{"bound", "read", path, "--bytes", fmt.Sprintf("1:%d", max(1, min(int(size), 1024)))}))
+	if lookBinaryFile(path, size) {
+		e.line(hdr + fmt.Sprintf(" binary=true bytes=%d", size))
+		delivered := e.flush(w)
+		ledgerSource("read", size, delivered, path, path)
+		return 0
+	}
 	if query, ok := flags["query"]; ok {
 		if _, other := flags["grep"]; other {
 			fmt.Fprintln(w, "bound read: --query and --grep are mutually exclusive")
 			return 2
 		}
 		k := flagInt(flags, "k", l.QueryDefault, l.QueryHard)
+		ctx := flagInt(flags, "C", 3, 30)
+		setTailFollowup(e, source, []string{"bound", "read", source.TailPath, "--query", query, "-k", strconv.Itoa(k), "-C", strconv.Itoa(ctx)})
 		e.line(hdr + " query=" + query)
-		err := rankFile(path, query, k, flagInt(flags, "C", 3, 30), e)
+		err := rankFile(path, query, k, ctx, source, e)
 		delivered := e.flush(w)
 		ledgerSource("read", size, delivered, path, path)
 		if err != nil {
@@ -73,7 +84,7 @@ func Read(args []string, w io.Writer) int {
 			fmt.Fprintln(w, err)
 			return 2
 		}
-		n := min(b-a+1, l.RunChars*3/2)
+		n := min(b-a+1, l.RunChars)
 		data, err := io.ReadAll(io.LimitReader(f, int64(n)))
 		if err != nil {
 			fmt.Fprintln(w, "incomplete=true:", err)
@@ -89,12 +100,16 @@ func Read(args []string, w io.Writer) int {
 	}
 	if re, ok := flags["grep"]; ok {
 		ctx := flagInt(flags, "C", 3, 30)
-		rx, err := regexp.Compile("(?i)" + re)
+		expr := re
+		if strings.ToLower(re) == re {
+			expr = "(?i)" + re // smart case: all-lowercase → insensitive
+		}
+		rx, err := regexp.Compile(expr)
 		if err != nil {
 			fmt.Fprintf(w, "[bound read] bad regex: %v\n", err)
 			return 2
 		}
-		e.line(hdr + " grep=" + re)
+		e.line(hdr + " grep=" + re + " view=partial")
 		n, readErr := grepFile(path, rx, ctx, 200, e)
 		if readErr != nil {
 			e.linef("incomplete=true read_error=%v", readErr)
@@ -121,17 +136,21 @@ func Read(args []string, w io.Writer) int {
 	}
 	switch {
 	case a > 0:
+		capped := false
 		if b-a+1 > l.ReadHard {
 			b = a + l.ReadHard - 1
 			hdr += fmt.Sprintf(" (range capped to %d lines)", l.ReadHard)
+			capped = true
 		}
-		e.line(hdr + fmt.Sprintf(" range=%d:%d", a, b))
+		e.line(hdr + fmt.Sprintf(" range=%d:%d view=partial", a, b))
 		readErr = printRange(path, a, b, e)
-		if b-a+1 < total {
-			e.line("truncated=true; explicit range covers only part of the source")
+		if capped {
+			e.line("truncated=true; requested range exceeded hard cap")
+		} else if b-a+1 < total {
+			e.line("view=partial; explicit range covers only part of the source")
 		}
 	case flags["outline"] == "true":
-		e.line(hdr)
+		e.line(hdr + " view=partial")
 		e.lines(outline(path, 200))
 	case total <= l.ReadSoft || flags["full"] == "true":
 		if total > l.ReadHard && flags["full"] == "true" {
@@ -140,7 +159,7 @@ func Read(args []string, w io.Writer) int {
 		e.line(hdr)
 		readErr = printRange(path, 1, total, e)
 	default:
-		e.line(hdr + " > soft limit; showing outline")
+		e.line(hdr + " > soft limit; showing outline view=partial")
 		e.lines(outline(path, 200))
 		e.setNext(ShellQuote([]string{"bound", "read", path, fmt.Sprintf("1:%d", min(total, l.ReadSoft))}))
 	}
@@ -350,7 +369,7 @@ func outline(path string, max int) []string {
 		}
 		t = strings.TrimRight(strings.TrimSpace(t), "{ ")
 		if len(t) > 110 {
-			t = t[:110] + "…"
+			t = bytePrefix(t, 110) + "…"
 		}
 		out = append(out, fmt.Sprintf("%6d: %s", n, t))
 	}
@@ -389,7 +408,7 @@ func ctagsOutline(path string, max int) []string {
 		}
 		src := strings.TrimSpace(m[4])
 		if len(src) > 90 {
-			src = src[:90] + "…"
+			src = bytePrefix(src, 90) + "…"
 		}
 		res = append(res, fmt.Sprintf("%6s: %-9s %s", m[3], m[2], src))
 	}

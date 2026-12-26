@@ -23,6 +23,22 @@ Reduce what enters context while retaining the evidence required to finish.
 
 ## Bounded output
 
+- For output whose size is unknown, select a capture boundary before executing.
+  `bound exec -- python3 script.py` captures arbitrary noninteractive argv;
+  `bound exec -- /bin/bash script.sh` covers compound commands and heredocs using
+  the explicitly selected shell. It preserves the environment, adds no timeout,
+  retains full bytes and status, and caps its receipt plus preview at 12,000 bytes.
+  Poll the same process with `write_stdin`; use its live spill for excerpts.
+  The limit must not terminate the producer or discard its evidence.
+- `bound capture < results.jsonl` bounds a combined result stream. Its producer
+  exit is unknown unless supplied with `--exit N`; use `bound exec` for commands.
+  Avoid printing the original results again after capturing them.
+- Hooks are not universal enforcement. Codex 0.153.4 emits shell hooks as
+  `Bash/{command}` and does not pre-hook `write_stdin` or outer `functions.exec`.
+  Keep an explicit output budget for both nested tools and the outer JS result;
+  collect detailed results in artifacts and print a compact aggregate. Independent
+  `text()`/`notify()` calls can bypass cooperative capture. Native token limits
+  are a fallback, not an exact byte limit or proof that full output was retained.
 - `bound run -- <cmd>` retains merged stdout/stderr and a `.meta.json` termination
   record, including small output. Check the actual exit status and timeout reason.
   Retain full per-check diagnostics; use targeted excerpts for context.
@@ -43,13 +59,15 @@ Reduce what enters context while retaining the evidence required to finish.
   execution via `bound log -- <cmd>` retains output and child termination status.
 - For a long log, profile before reading: `bound log <file> --grep RE --profile`.
   The `--- profile` section describes *when* matching lines arrived (rate per bin,
-  lines collapsed into events, inter-arrival spread, a Hawkes fit) and ends with a
-  heuristic `verdict:`. Treat it as a map, not a finding: it says where and in what
-  shape the events are, never why. Periodic → a timer or retry loop, read one cycle.
-  Duplicates → raise `--gap`. Non-stationary → read the bins, ignore the fit.
-  Cascade → read the first events of a burst, the rest are consequences.
-  Poisson-like → a per-bin threshold is enough. Verify the parameters printed on the
-  `hawkes` line before quoting the verdict, and narrow with `--since`/`--grep`.
+  lines collapsed into events, inter-arrival spread, a gated Hawkes fit) and ends
+  with a heuristic `verdict:`. Treat it as a map, not a finding. Periodic → timer
+  or retry. Inconclusive / lower `--gap` → collapse ate the signal. Clustered
+  (load vs cascade) → read the bins. Cascade → events consistent with a prior one.
+  Poisson-like → a per-bin threshold is enough. Check `resolution=` and the
+  `hawkes` parameters before quoting the verdict; narrow with `--since`/`--grep`.
+- `view=partial` means a requested range/tail/filter; `truncated=true` means the
+  budget cut something you asked for. `source_limited:` means the hook capped the
+  log source — the spill is not the full journal.
 - Captured output reports `timestamps=N/M`. At 0/M, time-based views need the tool's
   own timestamp flag (preferred; the hook adds `docker -t`, `kubectl --timestamps`) or
   `--stamp` for live streams only: it records when bound received a line, so buffered

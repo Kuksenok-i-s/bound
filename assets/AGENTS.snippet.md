@@ -6,6 +6,7 @@
   verify source before editing, and follow the shared indexing/refresh policy.
 - Bound noisy output with `bound run`, `bound grep`, `bound read`, `bound diff`, and
   `bound log`. Keep small outputs intact. Read relevant spill ranges, not whole spills.
+  Treat `view=partial` / `source_limited:` / profile verdicts as maps, not findings.
 - Use outlines and targeted ranges for large files; consider bytes as well as lines.
 - Reuse evidence; rerun for changed inputs, transient failures, external changes,
   or necessary verification. Keep structured intermediate data on disk.

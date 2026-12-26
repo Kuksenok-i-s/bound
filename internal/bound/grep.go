@@ -32,10 +32,10 @@ type match struct {
 // with total/returned counts, so the agent refines the query instead of paging.
 func Grep(args []string, w io.Writer) int {
 	l := DefaultLimits()
-	flags, pos, rest := parseFlags(args, "i", "w", "F", "hidden")
+	flags, pos, rest := parseFlags(args, "i", "w", "F", "hidden", "all")
 	pos = append(pos, rest...)
 	if len(pos) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: bound grep [-n N] [-i] [-w] [-F] [-t ext] [-g glob] <pattern> [paths...]")
+		fmt.Fprintln(os.Stderr, "usage: bound grep [-n N] [-i] [-w] [-F] [-t ext] [-g glob] [--all] <pattern> [paths...]")
 		return 2
 	}
 	max := flagInt(flags, "n", l.GrepDefault, l.GrepHard)
@@ -52,26 +52,27 @@ func Grep(args []string, w io.Writer) int {
 	var all []match
 	perFile := map[string]int{}
 	var order []string
-	for _, ln := range bytes.Split(out, []byte{'\n'}) {
-		if len(ln) == 0 {
-			continue
+	for _, m := range parseSearchOutput(out, tool) {
+		if perFile[m.file] == 0 {
+			order = append(order, m.file)
 		}
-		parts := strings.SplitN(string(ln), ":", 3)
-		if len(parts) < 3 {
-			continue
-		}
-		if perFile[parts[0]] == 0 {
-			order = append(order, parts[0])
-		}
-		perFile[parts[0]]++
-		all = append(all, match{parts[0], parts[1], strings.TrimSpace(stripANSI(parts[2]))})
+		perFile[m.file]++
+		all = append(all, m)
 	}
 
 	e := newEnvelope(l.RunChars)
 	truncated := len(all) > max
-	e.linef("[bound grep] %q matches=%d files=%d returned=%d truncated=%v (%s)", pattern, len(all), len(order), min(len(all), max), truncated, tool)
+	excludes := "on"
+	if flags["all"] == "true" {
+		excludes = "off"
+	}
+	e.linef("[bound grep] %q matches=%d files=%d returned=%d truncated=%v builtin_excludes=%s (%s)", pattern, len(all), len(order), min(len(all), max), truncated, excludes, tool)
 	if len(all) == 0 {
-		e.flush(w)
+		if excludes == "on" {
+			e.line("note: builtin excludes active (" + strings.Join(ignoredDirs[:8], ", ") + ", …); pass --all to search them")
+		}
+		delivered := e.flush(w)
+		ledger("grep", int64(len(out)), delivered, pattern)
 		return 1
 	}
 	if truncated {
@@ -125,7 +126,7 @@ func Grep(args []string, w io.Writer) int {
 		}
 		t := m.text
 		if len(t) > 160 {
-			t = t[:160] + "…"
+			t = bytePrefix(t, 160) + "…"
 		}
 		e.linef("  %s: %s", m.line, t)
 	}
@@ -146,9 +147,38 @@ func inKept(kept []match, m match) bool {
 	return false
 }
 
+func parseSearchOutput(out []byte, tool string) []match {
+	var all []match
+	if tool == "rg" && bytes.Contains(out, []byte{0}) {
+		// rg -0: file\0line\0text\n
+		for _, rec := range bytes.Split(out, []byte{'\n'}) {
+			if len(rec) == 0 {
+				continue
+			}
+			parts := bytes.SplitN(rec, []byte{0}, 3)
+			if len(parts) < 3 {
+				continue
+			}
+			all = append(all, match{string(parts[0]), string(parts[1]), strings.TrimSpace(stripANSI(string(parts[2])))})
+		}
+		return all
+	}
+	for _, ln := range bytes.Split(out, []byte{'\n'}) {
+		if len(ln) == 0 {
+			continue
+		}
+		parts := strings.SplitN(string(ln), ":", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		all = append(all, match{parts[0], parts[1], strings.TrimSpace(stripANSI(parts[2]))})
+	}
+	return all
+}
+
 func runSearch(flags map[string]string, pattern string, paths []string) ([]byte, string, error) {
 	if rg, err := exec.LookPath("rg"); err == nil && os.Getenv("BOUND_NO_RG") == "" {
-		argv := []string{"-n", "--no-heading", "-H", "--color", "never", "--max-columns", "300", "--max-columns-preview"}
+		argv := []string{"-n", "-0", "--no-heading", "-H", "--color", "never", "--max-columns", "300", "--max-columns-preview"}
 		if flags["i"] == "true" {
 			argv = append(argv, "-i")
 		} else {
@@ -169,11 +199,13 @@ func runSearch(flags map[string]string, pattern string, paths []string) ([]byte,
 		if g, ok := flags["g"]; ok {
 			argv = append(argv, "-g", g)
 		}
-		for _, d := range ignoredDirs {
-			argv = append(argv, "-g", "!"+d+"/")
-		}
-		for _, g := range ignoredGlobs {
-			argv = append(argv, "-g", "!"+g)
+		if flags["all"] != "true" {
+			for _, d := range ignoredDirs {
+				argv = append(argv, "-g", "!"+d+"/")
+			}
+			for _, g := range ignoredGlobs {
+				argv = append(argv, "-g", "!"+g)
+			}
 		}
 		argv = append(argv, "-e", pattern, "--")
 		argv = append(argv, paths...)
@@ -210,8 +242,10 @@ func walkSearch(flags map[string]string, pattern string, paths []string) ([]byte
 	}
 	glob := flags["g"]
 	skipDir := map[string]bool{}
-	for _, d := range ignoredDirs {
-		skipDir[d] = true
+	if flags["all"] != "true" {
+		for _, d := range ignoredDirs {
+			skipDir[d] = true
+		}
 	}
 	var buf bytes.Buffer
 	const maxFile = 4 << 20
@@ -222,7 +256,7 @@ func walkSearch(flags map[string]string, pattern string, paths []string) ([]byte
 			}
 			name := d.Name()
 			if d.IsDir() {
-				if p != root && (skipDir[name] || (strings.HasPrefix(name, ".") && flags["hidden"] != "true")) {
+				if p != root && (skipDir[name] || (strings.HasPrefix(name, ".") && flags["hidden"] != "true" && flags["all"] != "true")) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -235,9 +269,11 @@ func walkSearch(flags map[string]string, pattern string, paths []string) ([]byte
 					return nil
 				}
 			}
-			for _, g := range ignoredGlobs {
-				if ok, _ := filepath.Match(g, name); ok {
-					return nil
+			if flags["all"] != "true" {
+				for _, g := range ignoredGlobs {
+					if ok, _ := filepath.Match(g, name); ok {
+						return nil
+					}
 				}
 			}
 			info, err := d.Info()
@@ -260,7 +296,7 @@ func walkSearch(flags map[string]string, pattern string, paths []string) ([]byte
 				if rx.Match(line) {
 					t := string(line)
 					if len(t) > 300 {
-						t = t[:300]
+						t = bytePrefix(t, 300)
 					}
 					fmt.Fprintf(&buf, "%s:%d:%s\n", p, n, t)
 				}
